@@ -40,7 +40,7 @@ impl Ticket {
         if value == Outcome::Sent {
             ACCEPTED.fetch_add(1, Ordering::Relaxed);
         }
-        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        let now = crate::platform::time::tick_ms();
         *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, value.clone()));
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = value;
     }
@@ -277,7 +277,7 @@ pub(crate) unsafe fn sample_chat(controller: usize) {
         return;
     }
     let instance = game::read::<usize>(model + 0x58);
-    let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+    let now = crate::platform::time::tick_ms();
     if !game::inventory::chat_open_for(instance, now) {
         return;
     }
@@ -313,7 +313,7 @@ unsafe fn sample_in(model: usize, instance: usize, player: usize, source: Source
         return;
     }
     let world = World(game::read(player + 0x10), game::read(player + 0x18));
-    let observed_at = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+    let observed_at = crate::platform::time::tick_ms();
     if let Ok(mut g) = WORLD.try_lock() {
         *g = Some((world, observed_at));
     }
@@ -328,7 +328,7 @@ unsafe fn sample_in(model: usize, instance: usize, player: usize, source: Source
     };
     // A request can be queued while the rest of this HUD frame is sampling.
     // Read the clock AFTER taking it; the frame-start time may predate r.at.
-    let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+    let now = crate::platform::time::tick_ms();
     DEQUEUED.fetch_add(1, Ordering::Relaxed);
     LAST_AGE.store(now.saturating_sub(r.at), Ordering::Relaxed);
     let active = native_active(source, instance, now);
@@ -373,7 +373,7 @@ unsafe fn sample_in(model: usize, instance: usize, player: usize, source: Source
         return;
     }
     // Validation above may itself span a scheduling delay or a stop request.
-    let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+    let now = crate::platform::time::tick_ms();
     if let Some(outcome) = decision(&r, world, now, native_active(source, instance, now)) {
         r.ticket.finish(outcome);
         return;
@@ -391,7 +391,7 @@ pub(crate) fn worker_flags(now: u64, flags: u64) {
 }
 #[cfg(any(feature = "entrypoint", test))]
 pub(crate) fn diagnostic() -> String {
-    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let now = crate::platform::time::tick_ms();
     let observation = *WORLD.lock().unwrap_or_else(|e| e.into_inner());
     let result = LAST_RESULT
         .lock()
@@ -503,10 +503,7 @@ mod tests {
         ] {
             assert!(validate(text).is_ok());
             with_string(text, |pointer| {
-                assert_eq!(
-                    unsafe { game::string(pointer, 2048) }.as_deref(),
-                    Some(text)
-                );
+                assert_eq!(game::string(pointer, 2048).as_deref(), Some(text));
             });
         }
     }

@@ -32,6 +32,13 @@ pub fn set_fly_speed(blocks_per_second: f32) {
 
 /// Sets the player's velocity from the movement keys: W/A/S/D along the view
 /// direction, Space up, Shift down, and hovering when nothing is held.
+///
+/// # Safety
+///
+/// Game thread, inside the HUD callback, with `state` the live local player's StateVectorComponent
+/// copied in that callback (invariant 3): its first 12 bytes were just copied fault-safely, and the
+/// velocity at +0x18..+0x24 is written without a further check, which the 36-byte component covers.
+/// The view matrix is read only after a readability check.
 unsafe fn apply_fly(l: &Layout, instance: usize, state: usize) {
     let held = |vk: u16| FLY_INPUT.load(Ordering::Relaxed) && input::key_down(vk);
     let axis = |plus: u16, minus: u16| held(plus) as i32 as f32 - held(minus) as i32 as f32;
@@ -55,6 +62,10 @@ unsafe fn apply_fly(l: &Layout, instance: usize, state: usize) {
     }
 }
 
+/// # Safety
+///
+/// As for [`apply_fly`]: game thread, inside the HUD callback, with `state` the live local player's
+/// StateVectorComponent from that callback.
 pub(in crate::game) unsafe fn apply_movement(l: &Layout, instance: usize, state: usize) {
     if crate::game::freecam::blocking() {
         return;
@@ -76,6 +87,13 @@ const WHEEL_BUTTON: u8 = 4;
 // reach this boundary. ImGui receives its cursor position through WndProc.
 pub(in crate::game) type MouseFeedFn =
     unsafe extern "system" fn(usize, u8, u8, i16, i16, i16, i16, u8);
+/// # Safety
+///
+/// A MinHook detour over the game's `MouseDevice::feed` (invariant 4): only the game calls it, with
+/// that function's ABI, and `MOUSE_FEED` holds the trampoline stored before the hook was enabled.
+/// `mouse` is the live MouseDevice the game passes as `this`, so its fields up to +0x34 are read
+/// and written as the native function itself does; the event queue end is rewound only to a
+/// begin/end/capacity triple that passes the consistency checks.
 pub(in crate::game) unsafe extern "system" fn mouse_feed_hook(
     mouse: usize,
     button: u8,

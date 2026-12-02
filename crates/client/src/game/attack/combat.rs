@@ -78,7 +78,7 @@ pub fn target_snapshot() -> Option<TargetSnapshot> {
         return None;
     }
     let snapshot = (*TARGET_VIEW.try_lock().ok()?)?;
-    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let now = crate::platform::time::tick_ms();
     snapshot
         .current(TARGET.load(Ordering::Relaxed), now)
         .then_some(snapshot)
@@ -199,6 +199,9 @@ fn base_attack() -> Result<usize, String> {
 // part of ATTACK_SIGNATURE. Both verified attack wrappers tail-call it.
 pub(in crate::game) fn attack_helper() -> Result<usize, String> {
     let entry = base_attack()?;
+    // SAFETY: `entry` is the `ATTACK_SIGNATURE` match inside the main image's mapped, read-only
+    // code (`base_attack`), and bytes +6..+11 are within the matched prologue, so both reads stay
+    // in mapped image memory.
     unsafe {
         if read::<u8>(entry + 6) != 0xe9 {
             return Err("attack helper jump validation failed".into());
@@ -300,6 +303,12 @@ fn within_fov(eye: [f32; 3], direction: [f32; 3], bounds: [f32; 6], degrees: f32
     let to = std::array::from_fn(|i| (bounds[i] + bounds[i + 3]) * 0.5 - eye[i]);
     normalized(to).is_none_or(|v| dot(direction, v) >= (degrees * 0.5).to_radians().cos() - 1e-6)
 }
+/// # Safety
+///
+/// Game thread, inside the input callback that supplied `mode` and `player` (invariant 3). `mode`
+/// need not be valid: its first 16 bytes and its vtable's first 0x80 bytes are checked readable,
+/// and the vtable slot is only compared with the verified attack entries (invariant 2), never
+/// called here.
 unsafe fn attack_entry(mode: usize, player: usize) -> Option<usize> {
     if !readable(mode, 16) || read::<usize>(mode + 8) != player {
         return None;
@@ -315,6 +324,11 @@ unsafe fn attack_entry(mode: usize, player: usize) -> Option<usize> {
 }
 /// The component pools a target is checked with: owner, type, dead and
 /// removed flags, game type and metadata.
+///
+/// # Safety
+///
+/// As for `entities::component_pools`: game thread, current callback (invariant 3); `registry` need
+/// not be valid.
 unsafe fn target_pools(memory: &mut ReadBatch, registry: usize) -> [Option<usize>; 6] {
     entities::component_pools(
         memory,
@@ -381,6 +395,11 @@ fn aimed_hit(
         within_fov(eye, dir, bounds, fov).then_some(base)
     }
 }
+/// # Safety
+///
+/// Game thread, inside the input callback (invariant 3). `registry` and `entity` need not be valid:
+/// every pool, component and metadata read is validated, and the actor is returned only if it is
+/// readable for 0x250 bytes and matches `registry`/`entity` with a vtable in the main image.
 unsafe fn actor(
     registry: usize,
     entity: u32,
@@ -424,6 +443,10 @@ unsafe fn actor(
     }
     Some(actor)
 }
+/// # Safety
+///
+/// `actor` must already be checked readable through +0x1C (callers check 0x250 bytes). The vtable
+/// pointer is only compared with the image range, never called.
 unsafe fn actor_matches(actor: usize, registry: usize, entity: u32) -> bool {
     if read::<usize>(actor + 0x10) != registry || read::<u32>(actor + 0x18) != entity {
         return false;
@@ -432,6 +455,11 @@ unsafe fn actor_matches(actor: usize, registry: usize, entity: u32) -> bool {
     let vt = read::<usize>(actor);
     (base..end).contains(&vt)
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `player` need not be valid: `extent` bytes are
+/// checked readable first and `&&` stops on failure; every caller passes at least 0x1F8, so the
+/// dimension field at +0x1F0 is covered.
 unsafe fn same_world(player: usize, extent: usize, world: (usize, u32, usize)) -> bool {
     readable(player, extent)
         && read::<usize>(player + 0x10) == world.0
@@ -451,6 +479,16 @@ fn action_allowed(source: usize, now: u64) -> bool {
         && crate::input::is_foreground()
 }
 /// Returns true while aura owns repeated attacks, so autoclicker does not stack.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update that supplied `instance` and `player` (invariant 3),
+/// so the attack and swing calls happen where the game itself makes them (invariant 5). `player` is
+/// checked readable through its GameMode field and re-checked for the same world before every
+/// attack; the GameMode's attack slot must be one of the verified attack entries and the player's
+/// swing slot the verified swing function (invariant 2). Targets come from [`actor`], readable for
+/// 0x250 bytes, which on the analyzed builds this path requires (`actions_build`) covers the AABB
+/// pointer at 0x248.
 pub(in crate::game) unsafe fn sample(
     instance: usize,
     player: usize,
@@ -677,10 +715,8 @@ pub(in crate::game) unsafe fn sample(
         let (entity, kind, point) = candidate.chosen;
         let checked_point = point;
         let world = (registry, own, dimension);
-        if !action_allowed(
-            selected,
-            windows_sys::Win32::System::SystemInformation::GetTickCount64(),
-        ) || !same_world(player, l.actor_state.max(MODE) + 8, world)
+        if !action_allowed(selected, crate::platform::time::tick_ms())
+            || !same_world(player, l.actor_state.max(MODE) + 8, world)
         {
             break;
         }
@@ -689,10 +725,7 @@ pub(in crate::game) unsafe fn sample(
         }
         // Resolve the generation/owner and current bounds again immediately
         // before the call. The previous scan only retained an integer entity ID.
-        if !action_allowed(
-            selected,
-            windows_sys::Win32::System::SystemInformation::GetTickCount64(),
-        ) {
+        if !action_allowed(selected, crate::platform::time::tick_ms()) {
             break;
         }
         // Native attacks can remove entities or change the scene. Resolve
@@ -876,10 +909,14 @@ mod tests {
         ];
         registry[13] = nodes.as_ptr() as usize;
         registry[14] = registry[13] + std::mem::size_of_val(&nodes);
+        // SAFETY: `registry`, `nodes`, the pool arrays and `target` are live locals forming a fake
+        // registry; `actor` validates every read.
         let resolve = || unsafe { actor(registry.as_ptr() as usize, 0x40001, 0xb0b, false, true) };
         assert_eq!(resolve(), Some(target.as_ptr() as usize));
         // Emulate mutations made by intervening native attacks; every lookup
         // must read these buffers again rather than reuse a cached pool view.
+        // SAFETY: Each write lands inside a live local array (`kinds`, `owners`, `ids`, `flags` or
+        // one of the `nodes`), and the same fake registry is then resolved again.
         unsafe {
             kinds.as_mut_ptr().write(0x13f);
             assert_eq!(resolve(), None);
@@ -910,6 +947,8 @@ mod tests {
         player[3] = 0x40001;
         player[0x1f0 / 8] = 0x4560;
         let world = (0x1230, 0x40001, 0x4560);
+        // SAFETY: `player` is a live local array of `MODE + 8` bytes, which is exactly the extent
+        // passed to `same_world`.
         unsafe {
             assert!(same_world(player.as_ptr() as usize, MODE + 8, world));
             player[0x1f0 / 8] = 0x5670;

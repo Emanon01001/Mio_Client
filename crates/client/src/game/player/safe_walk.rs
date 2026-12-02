@@ -65,6 +65,14 @@ fn positions(bounds: [f32; 6], velocity: [f32; 3], margin: f32) -> Option<[[i32;
         ]
     }))
 }
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+/// callback (invariant 3): its vtable's local-player slot (this build's `vt_local_player`,
+/// invariant 2) is read after readability checks and called with it as `this`, as the game does
+/// (invariant 5). The returned player is checked readable through its state, AABB and dimension
+/// fields, and those components through the bytes read, before use; the edge query goes through
+/// `blocks::edge_unsupported`.
 pub(in crate::game) unsafe fn sneak(instance: usize, flags: u32, now: u64) -> bool {
     if !enabled() || now >= UNTIL.load(Ordering::Acquire) {
         STATUS.store(0, Ordering::Relaxed);

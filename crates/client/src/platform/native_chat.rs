@@ -17,7 +17,7 @@ static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static TARGETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static START: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
-unsafe fn string(address: usize) -> Option<String> {
+fn string(address: usize) -> Option<String> {
     game::string(address, 32768)
 }
 unsafe extern "system" fn receive_hook(context: usize, message: usize, kind: u32) -> usize {
@@ -113,10 +113,7 @@ mod tests {
             capacity: 15,
         };
         short.bytes[..6].copy_from_slice("短文".as_bytes());
-        assert_eq!(
-            unsafe { string(&short as *const _ as usize) }.as_deref(),
-            Some("短文")
-        );
+        assert_eq!(string(&short as *const _ as usize).as_deref(), Some("短文"));
         let data = "こんにちは from native chat".as_bytes().to_vec();
         let mut heap = NativeString {
             bytes: [0; 16],
@@ -124,7 +121,7 @@ mod tests {
             capacity: data.len().max(16),
         };
         heap.bytes[..8].copy_from_slice(&(data.as_ptr() as usize).to_le_bytes());
-        let owned = unsafe { string(&heap as *const _ as usize) }.unwrap();
+        let owned = string(&heap as *const _ as usize).unwrap();
         drop(data);
         assert_eq!(owned, "こんにちは from native chat");
     }
@@ -136,13 +133,13 @@ mod tests {
                 length,
                 capacity,
             };
-            assert!(unsafe { string(&invalid as *const _ as usize) }.is_none());
+            assert!(string(&invalid as *const _ as usize).is_none());
         }
         let invalid_pointer = NativeString {
             bytes: [0; 16],
             length: 20,
             capacity: 31,
         };
-        assert!(unsafe { string(&invalid_pointer as *const _ as usize) }.is_none());
+        assert!(string(&invalid_pointer as *const _ as usize).is_none());
     }
 }

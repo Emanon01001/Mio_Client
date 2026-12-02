@@ -61,6 +61,9 @@ pub fn available() -> Result<(), String> {
                 return Err(format!("inventorymove requires {}", crate::game::SUPPORTED));
             }
             let manager_getter = patch::find(SCREEN_MANAGER_SIGNATURE)?;
+            // SAFETY: `manager_getter` is the `SCREEN_MANAGER_SIGNATURE` match inside the main
+            // image's mapped, read-only code, and the 4-byte displacement at +10 is within the
+            // matched instruction, so the read stays in mapped image memory.
             let manager_offset = unsafe { read::<u32>(manager_getter + 10) as usize };
             if manager_offset != 0x5E8 {
                 return Err("unexpected screen manager layout".into());
@@ -77,9 +80,19 @@ pub fn available() -> Result<(), String> {
         .map_err(Clone::clone)
 }
 impl Reader {
+    /// # Safety
+    ///
+    /// As for [`Reader::read_screen`]: game thread, current callback; `instance` need not be valid.
     unsafe fn screen(&self, instance: usize) -> Screen {
         self.read_screen(instance).unwrap_or(Screen::Unknown)
     }
+    /// # Safety
+    ///
+    /// Game thread, inside the input callback that supplied `instance` (invariant 3). `instance`
+    /// need not be valid: every object on the chain (instance, screen manager, screen stack, top
+    /// screen, facade, holder, model) is checked readable before its fields are read; each vtable
+    /// getter must match this build's verified code, and the screen's name getter is checked byte
+    /// for byte inside the main image before the name is read. Nothing is called.
     unsafe fn read_screen(&self, instance: usize) -> Option<Screen> {
         let mut m = ReadBatch::new();
         if !m.readable(instance, self.manager_offset + 8) {
@@ -136,27 +149,11 @@ impl Reader {
         screen_name(&mut m, model + 0x20)
     }
 }
-unsafe fn screen_name(m: &mut ReadBatch, address: usize) -> Option<Screen> {
-    if !m.readable(address, 32) {
-        return None;
-    }
-    let length: usize = read(address + 16);
-    let capacity: usize = read(address + 24);
-    if length == 0 || length > 64 || length > capacity {
-        return None;
-    }
-    let data = if capacity < 16 {
-        address
-    } else {
-        read(address)
-    };
-    if !m.readable(data, length) {
-        return None;
-    }
-    Some(classify(std::slice::from_raw_parts(
-        data as *const u8,
-        length,
-    )))
+fn screen_name(m: &mut ReadBatch, address: usize) -> Option<Screen> {
+    m.with_string_bytes(address, 64, |bytes| {
+        (!bytes.is_empty()).then(|| classify(bytes))
+    })
+    .flatten()
 }
 
 pub fn request(on: bool, now: u64) {
@@ -253,6 +250,13 @@ pub fn movement_active(normal: bool, focused: bool, now: u64) -> bool {
             && AUTOMATIC.load(Ordering::Acquire))
 }
 /// Called before any movement reconciliation, including feature-OFF cleanup.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update that supplied `instance` and `player`, before
+/// movement reconciliation (invariant 3). `player` is checked readable through +0x1C, and the
+/// screen reader validates every read from `instance`; only the address of `instance` is stored,
+/// for use on this same thread.
 pub(in crate::game) unsafe fn sample(instance: usize, player: usize, now: u64) {
     let was_active = active();
     let on = ON.load(Ordering::Acquire) && now <= UNTIL.load(Ordering::Acquire);
@@ -310,8 +314,7 @@ pub fn diagnostic() -> String {
         KIND.load(Ordering::Acquire),
         active(),
         REQUESTED.load(Ordering::Acquire),
-        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
-            .saturating_sub(AT.load(Ordering::Acquire))
+        crate::platform::time::tick_ms().saturating_sub(AT.load(Ordering::Acquire))
     )
 }
 
@@ -358,6 +361,8 @@ mod tests {
         let mut text = [0usize; 4];
         text[2] = 10;
         text[3] = 15;
+        // SAFETY: `text` is a live 32-byte local laid out as an MSVC string; the 10-byte copy and
+        // the word writes stay inside it, and `screen_name` validates each read.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 b"hud_screen".as_ptr(),

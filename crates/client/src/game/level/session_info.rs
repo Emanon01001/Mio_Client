@@ -3,9 +3,9 @@
 //! identity reader (WorldMap) and the level roster (PlayerList); either may
 //! be unverified for a build, and that part is then left out.
 use crate::game::{player_roster, world_info};
+use crate::platform::time::tick_ms;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 const INTERVAL_MS: u64 = 5000;
 /// Older readings are not reported (left the world, or the hook stopped).
@@ -43,6 +43,11 @@ impl Drop for Subscription {
 }
 
 /// On the game callback, with the local player.
+///
+/// # Safety
+///
+/// On the game thread inside the HUD callback, with `player` the live local player (invariant 3).
+/// Both readers validate everything they read from `player`.
 pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
     if USERS.load(Ordering::Acquire) == 0
         || now.saturating_sub(LAST.load(Ordering::Relaxed)) < INTERVAL_MS
@@ -63,5 +68,5 @@ pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
 pub(crate) fn info() -> Option<Info> {
     let slot = INFO.lock().unwrap_or_else(|e| e.into_inner());
     let (at, info) = slot.as_ref()?;
-    (unsafe { GetTickCount64() }.saturating_sub(*at) <= MAX_AGE_MS).then(|| info.clone())
+    (tick_ms().saturating_sub(*at) <= MAX_AGE_MS).then(|| info.clone())
 }

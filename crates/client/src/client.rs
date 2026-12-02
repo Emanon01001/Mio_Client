@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 
+use crate::platform::time::tick_ms;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, Sleep, WaitForSingleObject,
 };
@@ -407,7 +407,7 @@ pub fn run(hmodule: HMODULE) -> bool {
                 active: paused.is_none(),
                 paused,
                 focused,
-                now_ms: unsafe { GetTickCount64() },
+                now_ms: tick_ms(),
             });
         }
 
@@ -415,7 +415,7 @@ pub fn run(hmodule: HMODULE) -> bool {
     }
 
     // Shutdown: undo everything, then decide whether unloading is safe.
-    gui::DORMANT.store(true, Ordering::Relaxed);
+    gui::DORMANT.store(true, Ordering::Release);
     gui::window_layout::poll(&config.dir, true);
     lock().disable_all();
     modules::world_map::shutdown_storage();
@@ -435,7 +435,8 @@ pub fn run(hmodule: HMODULE) -> bool {
     }
 
     let overlay_ok = overlay != gui::Overlay::RetainDll;
-    let unload = timer_ok && reader_ok && game_ok && visual_ok && net_ok && overlay_ok;
+    let dialog_ok = gui::file_dialog::stop();
+    let unload = timer_ok && reader_ok && dialog_ok && game_ok && visual_ok && net_ok && overlay_ok;
     if unload {
         log!("クライアントを解除しました");
     } else {
@@ -445,6 +446,9 @@ pub fn run(hmodule: HMODULE) -> bool {
         }
         if !overlay_ok {
             log!("（描画フックの解除を確認できないため、ゲーム終了までDLLを保持します）");
+        }
+        if !dialog_ok {
+            log!("（ファイル選択が開いているため、ゲーム終了までDLLを保持します）");
         }
         if !visual_ok {
             log!("（視界のフックが実行中のため、ゲーム終了まで保持します）");

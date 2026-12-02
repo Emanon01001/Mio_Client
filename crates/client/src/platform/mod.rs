@@ -8,3 +8,5 @@ pub(crate) mod input;
 pub(crate) mod native_chat;
 #[cfg_attr(not(feature = "entrypoint"), allow(dead_code))]
 pub(crate) mod net;
+pub(crate) mod process_memory;
+pub(crate) mod time;

@@ -9,6 +9,9 @@ use std::{
 #[allow(dead_code)]
 #[path = "../src/platform/input.rs"]
 mod input;
+#[allow(dead_code)]
+#[path = "../src/app/settings_file.rs"]
+mod settings_file;
 mod bench_logging {
     #[macro_export]
     macro_rules! log {

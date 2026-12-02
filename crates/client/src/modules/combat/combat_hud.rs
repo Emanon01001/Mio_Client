@@ -4,8 +4,8 @@
 //! from `game::hits`, which watches entity health; nothing is written to the
 //! game.
 
+use crate::platform::time::tick_ms;
 use hudhook::imgui::Ui;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::game::{self, hits};
 use crate::modules::entity_kind;
@@ -84,7 +84,7 @@ impl Module for CombatHud {
         if let Some(e) = &self.unavailable {
             return format!("({e})");
         }
-        match hits::feed(unsafe { GetTickCount64() }) {
+        match hits::feed(tick_ms()) {
             Some(feed) => format!("撃破{} / ヒット{}", feed.kills, feed.hits),
             None => "（ワールド未接続）".into(),
         }
@@ -93,7 +93,7 @@ impl Module for CombatHud {
         if !crate::modules::hud_view() {
             return;
         }
-        let now = unsafe { GetTickCount64() };
+        let now = tick_ms();
         let Some(feed) = hits::feed(now) else {
             return;
         };

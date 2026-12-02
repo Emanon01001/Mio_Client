@@ -3,11 +3,11 @@
 //! callback, quaternion/optics checks and writable-page checks before writing.
 use crate::game::{read, readable};
 use crate::input;
+use crate::platform::time::tick_ms;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Mutex, OnceLock,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 pub(in crate::game) const POSITION: usize = 0x40;
 const LIMIT: f32 = 30_000_000.;
@@ -201,6 +201,10 @@ impl Session {
 /// Finds the render camera setup and the origin offsets it stores to.
 pub(in crate::game) fn render_target() -> Result<usize, String> {
     RENDER_TARGET
+        // SAFETY: `site` is the `RENDER_CAMERA_ORIGIN_SIGNATURE` match in the main image's `.text`,
+        // which starts at least 0x1000 bytes into the image, so every byte read (the operands at
+        // +14/+48 and the backward prologue scan over at most 0x1000 bytes, including `at - 1`)
+        // lies in mapped, read-only image memory.
         .get_or_init(|| unsafe {
             let site = crate::game::patch::find(crate::signatures::RENDER_CAMERA_ORIGIN_SIGNATURE)
                 .map_err(|e| format!("Freecam 描画カメラ: {e}"))?;
@@ -277,17 +281,34 @@ fn pick_render_camera(
 }
 
 /// A live CameraComponent: readable, writable position, sane values.
+///
+/// # Safety
+///
+/// None: `camera` need not be valid. Its 0x5C bytes are checked to be committed read-write (hence
+/// readable) memory before [`camera_values`] reads them. Call it on the game thread so the
+/// component stays alive while used (invariant 3).
 unsafe fn camera_ok(camera: usize) -> bool {
     // A committed read-write page is readable too: one VirtualQuery.
     camera != 0 && crate::game::freelook::writable(camera, 0x5c) && camera_values(camera)
 }
 
 /// The values of a CameraComponent known to be readable look sane.
+///
+/// # Safety
+///
+/// `camera` must be readable through +0x5C (callers check 0x5C writable bytes or a containing
+/// writable region): the position at +0x40 and the optics at +0x4C..+0x5C are read without a
+/// further check.
 unsafe fn camera_values(camera: usize) -> bool {
     sane(read(camera + POSITION)) && optics(read(camera + 0x4c))
 }
 
 /// The committed read-write region holding `at`, as [start, end).
+///
+/// # Safety
+///
+/// None beyond the FFI call: VirtualQuery only inspects `at` and writes into the owned local `m`,
+/// for which all-zero is a valid value (invariant 6).
 unsafe fn writable_region(at: usize) -> Option<(usize, usize)> {
     use windows_sys::Win32::System::Memory::{
         VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_READWRITE,
@@ -305,6 +326,12 @@ unsafe fn writable_region(at: usize) -> Option<(usize, usize)> {
 
 /// Looks for the render camera around the updated camera, matching the
 /// origin the setup has just written.
+///
+/// # Safety
+///
+/// Game thread, inside the camera callback (invariant 3). `own` need not be valid: one VirtualQuery
+/// finds its committed read-write region, and only candidates whose whole 0x5C bytes lie inside
+/// that region are read.
 unsafe fn find_render_camera(own: usize, origin: [f32; 3], now: u64) -> Option<usize> {
     if own == 0 || now < NEXT_SEARCH.load(Ordering::Relaxed) {
         return None;
@@ -333,6 +360,14 @@ unsafe fn find_render_camera(own: usize, origin: [f32; 3], now: u64) -> Option<u
 }
 
 /// LevelRendererPlayer's camera setup: render from the Freecam camera.
+///
+/// # Safety
+///
+/// A MinHook detour over LevelRendererPlayer's camera setup (invariant 4): only the game's render
+/// path calls it, with that function's ABI, and `RENDER_ORIGINAL` holds the trampoline stored
+/// before the hook was enabled; it always forwards. The render camera is written only after
+/// `camera_ok` confirmed its 0x5C bytes committed read-write, and `renderer` is read only after a
+/// readability check and a vtable match with the one learned on the game thread.
 pub(in crate::game) unsafe extern "system" fn render_hook(
     renderer: usize,
     params: usize,
@@ -342,7 +377,7 @@ pub(in crate::game) unsafe extern "system" fn render_hook(
     crate::game::actions::IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     let original: unsafe extern "system" fn(usize, usize, usize, usize) -> usize =
         std::mem::transmute(RENDER_ORIGINAL.load(Ordering::Acquire));
-    let now = GetTickCount64();
+    let now = tick_ms();
     let position = render_position(now);
     // Before the setup: put the Freecam position into the render camera.
     let render_camera = RENDER_CAMERA.load(Ordering::Relaxed);
@@ -385,6 +420,8 @@ pub fn available() -> Result<(), String> {
     }
     let anchor = crate::game::patch::find(crate::signatures::CAMERA_POSITION_COPY_SIGNATURE)
         .map_err(|e| format!("Freecam カメラ位置の検証: {e}"))?;
+    // SAFETY: `anchor` is the `CAMERA_POSITION_COPY_SIGNATURE` match inside the main image's
+    // mapped, read-only code; +4 is within the matched instruction bytes.
     if unsafe { read::<u8>(anchor + 4) } as usize != POSITION {
         return Err("Freecam カメラ位置の配置が一致しません".into());
     }
@@ -403,7 +440,7 @@ pub fn request(on: bool, now: u64, speed: f32, boost: f32) {
 }
 pub fn blocking() -> bool {
     let until = UNTIL.load(Ordering::Acquire);
-    until != 0 && ABSENT.load(Ordering::Relaxed) == 0 && unsafe { GetTickCount64() } < until
+    until != 0 && ABSENT.load(Ordering::Relaxed) == 0 && tick_ms() < until
 }
 pub(in crate::game) fn pending() -> bool {
     PENDING.load(Ordering::Acquire)
@@ -431,6 +468,13 @@ pub(in crate::game) fn observe_player(player: usize, now: u64) {
 }
 /// Only called while the live local Actor and its pose are validated, on the
 /// native camera callback. Identity includes the actor's generation and world.
+///
+/// # Safety
+///
+/// Game thread, inside the native camera callback, while the live local actor and its pose are
+/// validated (invariant 3). `camera` is checked to be committed read-write memory through +0x5C
+/// before its position and optics are read or the position written, and `player` is checked
+/// readable through +0x208, which covers the registry, entity and dimension fields read.
 pub(in crate::game) unsafe fn apply(camera: usize, player: usize, q: [f32; 4], now: u64) -> bool {
     if !blocking() && !pending() {
         return false;

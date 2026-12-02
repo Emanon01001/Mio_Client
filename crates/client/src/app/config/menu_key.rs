@@ -4,7 +4,7 @@ use super::{DEFAULT_TEXT, FILE_NAME};
 use crate::input;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -13,7 +13,6 @@ use toml::{Spanned, Value};
 static PENDING: Mutex<Option<u16>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static RETRY_AT: AtomicU64 = AtomicU64::new(0);
-const MAX_BYTES: u64 = 1024 * 1024;
 /// The key in effect and the eject key it must differ from, published by the
 /// overlay (render thread) for profiles (main loop); 0 while it is not running.
 static CURRENT: AtomicU16 = AtomicU16::new(0);
@@ -154,21 +153,7 @@ fn replace_key(source: &str, key: u16) -> Result<String, String> {
     Ok(result)
 }
 fn read(path: &Path) -> Result<Option<String>, String> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("設定ファイルが1MiBの上限を超えています".into());
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|e| e.to_string())
+    crate::app::settings_file::read(path).map_err(|e| e.to_string())
 }
 fn save(dir: &Path, key: u16) -> Result<(), String> {
     let path = dir.join(FILE_NAME);
@@ -202,7 +187,7 @@ fn save(dir: &Path, key: u16) -> Result<(), String> {
     result
 }
 pub(crate) fn poll(dir: &Path) {
-    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let now = crate::platform::time::tick_ms();
     if now < RETRY_AT.load(Ordering::Relaxed) {
         return;
     }

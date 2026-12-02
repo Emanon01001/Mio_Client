@@ -26,7 +26,7 @@ impl fmt::Display for PatternError {
 impl std::error::Error for PatternError {}
 
 fn parse_byte(tok: &str) -> Result<u8, PatternError> {
-    if tok.len() != 2 {
+    if tok.len() != 2 || !tok.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(PatternError::BadToken(tok.to_string()));
     }
     u8::from_str_radix(tok, 16).map_err(|_| PatternError::BadToken(tok.to_string()))
@@ -1024,6 +1024,22 @@ mod tests {
         ));
         assert!(parse_hex_bytes("90 ??").is_err());
         assert_eq!(parse_hex_bytes("90 eb").unwrap(), vec![0x90, 0xEB]);
+    }
+
+    #[test]
+    fn byte_tokens_require_two_ascii_hex_digits() {
+        for token in ["+F", "-F", "F", "0x", "é"] {
+            assert_eq!(
+                parse_hex_bytes(token),
+                Err(PatternError::BadToken(token.into()))
+            );
+            assert_eq!(
+                format!("90 {token} ??").parse::<Pattern>().unwrap_err(),
+                PatternError::BadToken(token.into())
+            );
+        }
+        assert_eq!(parse_hex_bytes("0f Ff").unwrap(), [0x0f, 0xff]);
+        assert!("aF ? ??".parse::<Pattern>().unwrap().matches(&[0xaf, 0, 0]));
     }
 
     #[test]

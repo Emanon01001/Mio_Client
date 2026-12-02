@@ -9,6 +9,7 @@ use crate::game::{
     memory::ReadBatch,
     metadata, patch, read,
 };
+use crate::platform::time::tick_ms;
 use crate::signatures::FISH_EVENT_SIGNATURE;
 use hudhook::mh::{MH_CreateHook, MH_EnableHook, MH_Initialize, MH_STATUS};
 use std::{
@@ -18,7 +19,7 @@ use std::{
         Mutex, OnceLock,
     },
 };
-use windows_sys::Win32::System::{SystemInformation::GetTickCount64, Threading::Sleep};
+use windows_sys::Win32::System::Threading::Sleep;
 
 const HOOK_FLAG: u32 = type_hash("FishingHookFlagComponent");
 const BITE_EVENT: u8 = 13;
@@ -134,6 +135,9 @@ pub fn available() -> Result<(), String> {
                 ));
             };
             let slot = image().0 + hook_vtable + 0x220;
+            // SAFETY: `hook_vtable` is the FishingHook vtable derived from this build's code
+            // (`compatibility::derive`: the only `.rdata` table holding the event function at
+            // +0x220), so the slot read stays in mapped image memory.
             if unsafe { read::<usize>(slot) } != target {
                 return Err("FishingHook event vtable mismatch".into());
             }
@@ -152,6 +156,10 @@ pub fn enable(on: bool) -> Result<(), String> {
     }
     available()?;
     let target = TARGET.get().unwrap().as_ref().map_err(Clone::clone)?;
+    // SAFETY: `target` is the fishing event function found by `FISH_EVENT_SIGNATURE` on an analyzed
+    // build and confirmed to be the FishingHook vtable's +0x220 entry (invariant 2); `detour` has
+    // its exact `EventFn` ABI, and the trampoline is stored in `ORIGINAL` before `MH_EnableHook`
+    // makes the detour reachable (invariant 4).
     unsafe {
         match MH_Initialize() {
             MH_STATUS::MH_OK | MH_STATUS::MH_ERROR_ALREADY_INITIALIZED => {}
@@ -184,9 +192,15 @@ pub fn configure(recast: bool, delay: u64, reserve: u16, clear_view: bool) {
     CLEAR_VIEW.store(clear_view, Ordering::Relaxed);
 }
 
+/// # Safety
+///
+/// A MinHook detour over the FishingHook event function (invariant 4): only the game calls it, with
+/// that function's ABI, and `ORIGINAL` holds the trampoline stored before the hook was enabled.
+/// `hook` is checked readable for 0x1F8 bytes and must have the derived FishingHook vtable before
+/// its fields are read; the event is always forwarded unchanged.
 unsafe extern "system" fn detour(hook: usize, event: u8, data: i32) {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-    let now = GetTickCount64();
+    let now = tick_ms();
     if (12..=14).contains(&event) {
         EVENTS[(event - 12) as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -233,6 +247,11 @@ unsafe extern "system" fn detour(hook: usize, event: u8, data: i32) {
     original(hook, event, data);
     IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
 }
+/// # Safety
+///
+/// Game thread, inside the input callback that supplied `player` (invariant 3). `player` need not
+/// be valid: it is checked readable through +0x1F8 before its world fields are read, and the
+/// unique-id component is validated by `PoolView`.
 unsafe fn world_uid(player: usize) -> Option<(World, u64)> {
     let mut m = ReadBatch::new();
     if !m.readable(player, 0x1f8) {
@@ -249,6 +268,11 @@ unsafe fn world_uid(player: usize) -> Option<(World, u64)> {
     let uid = read::<u64>(at);
     (uid != 0 && uid != u64::MAX).then_some((world, uid))
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `world.0` need not be a valid registry: the pools
+/// are validated by `component_pools`, `PoolView` and `metadata::View`, and each entity slot is
+/// read inside the validated range.
 unsafe fn own_hooks(world: World, uid: u64) -> Option<Vec<u32>> {
     let mut m = ReadBatch::new();
     let [hooks, meta] = component_pools(&mut m, world.0, [HOOK_FLAG, metadata::HASH]);
@@ -273,6 +297,13 @@ fn valid_bite(b: Bite, world: World, now: u64, hooks: &[u32]) -> bool {
     b.world == world && now.saturating_sub(b.at) <= 500 && hooks.contains(&b.hook)
 }
 /// `busy` serializes with AutoEat/AutoTool. Caller already checked game focus/UI.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance and
+/// `player` the player of that callback, after the caller checked focus and UI (invariant 3). The
+/// player is read through validating helpers, and the use button is pressed and released only
+/// through `actions::fishing_use` with that `instance` (invariant 5).
 pub(in crate::game) unsafe fn sample(
     instance: usize,
     player: usize,
@@ -512,6 +543,7 @@ pub fn shutdown() -> bool {
         if STATE.try_lock().is_ok_and(|s| s.pressed.is_none()) {
             return true;
         }
+        // SAFETY: Sleep takes a plain millisecond count and has no other preconditions.
         unsafe {
             Sleep(1);
         }

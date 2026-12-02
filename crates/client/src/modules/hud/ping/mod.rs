@@ -123,7 +123,7 @@ impl Drop for Worker {
 fn run(shared: Shared) {
     let guid = (unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() } as u64)
         << 32
-        | unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        | crate::platform::time::tick_ms();
     loop {
         let (peer, generation, interval_ms) = {
             let state = shared

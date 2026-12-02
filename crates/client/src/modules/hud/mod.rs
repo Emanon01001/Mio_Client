@@ -27,8 +27,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use crate::platform::time::tick_ms;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::settings::{Detail, Value};
@@ -325,7 +325,7 @@ fn direction_text() -> String {
 pub(super) fn memory_text() -> String {
     static AT: AtomicU64 = AtomicU64::new(0);
     static MEGABYTES: AtomicU64 = AtomicU64::new(0);
-    let now = unsafe { GetTickCount64() };
+    let now = tick_ms();
     if now.saturating_sub(AT.load(Ordering::Relaxed)) >= MEMORY_REFRESH_MS {
         let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -370,13 +370,13 @@ fn format_elapsed(ms: u64) -> String {
 
 fn stopwatch_text() -> String {
     let start = STOPWATCH_START.load(Ordering::Relaxed);
-    format_elapsed(unsafe { GetTickCount64() }.saturating_sub(start))
+    format_elapsed(tick_ms().saturating_sub(start))
 }
 
 /// Switching the stopwatch on starts it from zero.
 fn stopwatch_toggle(on: bool) -> Result<(), String> {
     if on {
-        STOPWATCH_START.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+        STOPWATCH_START.store(tick_ms(), Ordering::Relaxed);
     }
     Ok(())
 }

@@ -1,9 +1,12 @@
 //! Explicit snapshots of module switches and their menu-adjustable values.
+use crate::app::settings_file;
 use crate::{log, modules::Modules};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_MODULES: usize = 256;
+const MAX_PROFILES: usize = 128;
+const DIRECTORY_FULL: &str = "プロファイルが多すぎます（最大128件）";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setting {
@@ -112,11 +115,16 @@ impl Profiles {
         Ok(self.dir.join(format!("{name}.toml")))
     }
     fn refresh(&mut self) -> Result<(), String> {
-        self.names.clear();
-        if !self.dir.exists() {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(&self.dir).map_err(|e| format!("profiles: {e}"))? {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.names.clear();
+                return Ok(());
+            }
+            Err(e) => return Err(format!("profiles: {e}")),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
                 continue;
@@ -132,15 +140,15 @@ impl Profiles {
                     .and_then(|p| p.to_str())
                     .filter(|s| valid_name(s))
                 {
-                    self.names.push(name.to_string());
-                    if self.names.len() > 128 {
-                        self.names.clear();
-                        return Err("プロファイルが多すぎます（最大128件）".into());
+                    if names.len() == MAX_PROFILES {
+                        return Err(DIRECTORY_FULL.into());
                     }
+                    names.push(name.to_string());
                 }
             }
         }
-        self.names.sort_by_key(|s| s.to_lowercase());
+        names.sort_by_key(|s| s.to_lowercase());
+        self.names = names;
         Ok(())
     }
     fn write(
@@ -160,10 +168,12 @@ impl Profiles {
         if text.len() as u64 > MAX_BYTES {
             return Err("プロファイルのファイルが大きすぎます".into());
         }
+        self.refresh()?;
+        if self.names.len() == MAX_PROFILES && !path.try_exists().map_err(|e| e.to_string())? {
+            return Err(DIRECTORY_FULL.into());
+        }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let temporary = path.with_extension("toml.tmp");
-        std::fs::write(&temporary, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+        settings_file::replace(&path, &text).map_err(|e| e.to_string())?;
         self.refresh()?;
         Ok(())
     }
@@ -197,7 +207,21 @@ fn apply(profile: Profile, modules: &mut Modules) -> Result<Vec<String>, String>
 /// A profile file anywhere on disk, validated and bounded like the saved ones.
 fn read_file(path: &Path) -> Result<Profile, String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+    let file = std::fs::File::options()
+        .read(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("通常のプロファイルファイルではありません".into());
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err("プロファイルのファイルが大きすぎます".into());
+    }
     let mut text = String::new();
     file.take(MAX_BYTES + 1)
         .read_to_string(&mut text)
@@ -436,5 +460,29 @@ enabled = true
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(root.join("profiles"));
         let _ = std::fs::remove_dir(root);
+    }
+
+    #[test]
+    fn profile_limit_is_enforced_before_creating_a_new_file() {
+        let root = std::env::temp_dir().join(format!("mio-profile-limit-{}", std::process::id()));
+        let mut profiles = Profiles::new(&root);
+        std::fs::create_dir_all(profiles.dir()).unwrap();
+        for index in 0..MAX_PROFILES {
+            std::fs::write(profiles.path(&format!("profile-{index}")).unwrap(), "").unwrap();
+        }
+        let modules = new_profile().modules;
+        assert_eq!(
+            profiles.write("extra", modules.clone(), None).unwrap_err(),
+            DIRECTORY_FULL
+        );
+        assert!(!profiles.path("extra").unwrap().exists());
+        assert_eq!(profiles.names.len(), MAX_PROFILES);
+        profiles.write("profile-0", modules, None).unwrap();
+        assert_eq!(profiles.read("profile-0").unwrap().version, 1);
+        for index in 0..MAX_PROFILES {
+            std::fs::remove_file(profiles.path(&format!("profile-{index}")).unwrap()).unwrap();
+        }
+        std::fs::remove_dir(profiles.dir()).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

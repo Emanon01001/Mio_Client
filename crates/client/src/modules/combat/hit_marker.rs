@@ -3,8 +3,8 @@
 //! hits come from `game::hits`, which watches entity health; nothing is
 //! written to the game.
 
+use crate::platform::time::tick_ms;
 use hudhook::imgui::Ui;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::game::{self, hits};
 use crate::modules::settings::{Detail, Value};
@@ -102,7 +102,7 @@ impl Module for HitMarker {
         if !crate::modules::hud_view() {
             return;
         }
-        let now = unsafe { GetTickCount64() };
+        let now = tick_ms();
         let Some(feed) = hits::feed(now) else {
             return;
         };

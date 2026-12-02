@@ -1,9 +1,9 @@
 //! World facts read on the game thread. Currently: which dimension the local
 //! player is in. Read-only; see analysis/notes/blocks.md for the pointer path.
 use crate::game::{known_build, layout::image, memory, read};
+use crate::platform::time::tick_ms;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 /// Actor -> its dimension (the same field `blocks.rs` starts from).
 const ACTOR_DIMENSION: usize = 0x1F0;
@@ -48,6 +48,12 @@ struct Reading {
 static LAST_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static READING: Mutex<Option<Reading>> = Mutex::new(None);
 
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3). `player` need not be
+/// valid: the dimension pointer is read after a readability check, the dimension must be readable
+/// through its id string and have a vtable in the main image, and both strings are copied by
+/// `ReadBatch::string`.
 unsafe fn dimension_fields(player: usize) -> Option<(String, Option<String>)> {
     let mut batch = memory::ReadBatch::new();
     if !batch.readable(player.checked_add(ACTOR_DIMENSION)?, 8) {
@@ -70,6 +76,9 @@ unsafe fn dimension_fields(player: usize) -> Option<(String, Option<String>)> {
         .filter(|s| !s.is_empty());
     Some((name, id))
 }
+/// # Safety
+///
+/// As for [`dimension_fields`]: game thread, current callback; `player` need not be valid.
 pub(in crate::game) unsafe fn read_dimension(player: usize) -> Option<(String, Realm)> {
     let (name, id) = dimension_fields(player)?;
     let realm = classify(id.as_deref().unwrap_or(&name));
@@ -77,6 +86,10 @@ pub(in crate::game) unsafe fn read_dimension(player: usize) -> Option<(String, R
 }
 /// Persistence uses the identifier itself, never a substring classification
 /// of a custom dimension's display name.
+///
+/// # Safety
+///
+/// As for [`dimension_fields`]: game thread, current callback; `player` need not be valid.
 pub(in crate::game) unsafe fn storage_dimension(player: usize) -> Option<String> {
     let (name, id) = dimension_fields(player)?;
     canonical_dimension(id.as_deref().unwrap_or(&name))
@@ -96,6 +109,11 @@ fn canonical_dimension(id: &str) -> Option<String> {
 }
 
 /// Only called inside the HUD hook, while the local player is live.
+///
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while the local player is live (invariant 3); see
+/// [`dimension_fields`].
 pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
     if now.saturating_sub(LAST_SAMPLE.load(Ordering::Relaxed)) < INTERVAL_MS {
         return;
@@ -119,7 +137,7 @@ pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
 pub fn dimension() -> Option<(String, Realm)> {
     let slot = READING.lock().unwrap_or_else(|e| e.into_inner());
     let reading = slot.as_ref()?;
-    (unsafe { GetTickCount64() }.saturating_sub(reading.at) <= MAX_AGE_MS)
+    (tick_ms().saturating_sub(reading.at) <= MAX_AGE_MS)
         .then(|| (reading.name.clone(), reading.realm))
 }
 
@@ -172,6 +190,7 @@ mod tests {
         assert_eq!(dimension(), None);
         assert_eq!(realm(), None);
         // A null player is rejected before any read.
+        // SAFETY: A null player is rejected by the readability check before any read.
         assert_eq!(unsafe { read_dimension(0) }, None);
     }
 }

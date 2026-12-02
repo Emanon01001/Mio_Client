@@ -307,8 +307,7 @@ impl Module for ChatRepeat {
                     self.stop("停止");
                 }
             } else if ui.button("送信を開始") {
-                let now =
-                    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+                let now = crate::platform::time::tick_ms();
                 if let Err(e) = self.start(now) {
                     self.error = e;
                 }

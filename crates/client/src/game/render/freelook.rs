@@ -13,9 +13,8 @@ use std::{
         Mutex, OnceLock,
     },
 };
-use windows_sys::Win32::System::{
-    Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_READWRITE},
-    SystemInformation::GetTickCount64,
+use windows_sys::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_READWRITE,
 };
 pub(in crate::game) static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TARGET: OnceLock<Result<usize, String>> = OnceLock::new();
@@ -49,6 +48,13 @@ struct PoseView {
     head: usize,
 }
 impl PoseView {
+    /// # Safety
+    ///
+    /// Game thread, inside the camera callback that supplied `player` (invariant 3). `player` need
+    /// not be valid: it is checked readable through +0x258, covering the registry, entity and
+    /// rotation fields read; the head and rotation components are validated by `PoolView` (the
+    /// rotation must be the one the actor points to), and both are checked writable before a view
+    /// is returned.
     unsafe fn resolve(player: usize) -> Option<Self> {
         let mut m = ReadBatch::new();
         if !m.readable(player, 0x258) {
@@ -72,6 +78,10 @@ impl PoseView {
         (m.readable(rotation, 16) && writable(rotation, 16) && writable(head, 8))
             .then_some(Self { rotation, head })
     }
+    /// # Safety
+    ///
+    /// The view must come from [`PoseView::resolve`] in the current game-thread callback (invariant
+    /// 3), whose checks cover the 16 + 8 bytes read here.
     unsafe fn get(&self) -> Option<Pose> {
         let pose = Pose {
             rotation: read(self.rotation),
@@ -83,6 +93,11 @@ impl PoseView {
             .all(|v| v.is_finite() && v.abs() < 1e6)
             .then_some(pose)
     }
+    /// # Safety
+    ///
+    /// The view must come from [`PoseView::resolve`] in the current game-thread callback (invariant
+    /// 3), which checked both ranges to be committed read-write memory; the values have the
+    /// components' own layout.
     unsafe fn set(&self, pose: Pose) {
         (self.rotation as *mut [f32; 4]).write_unaligned(pose.rotation);
         (self.head as *mut [f32; 2]).write_unaligned(pose.head);
@@ -176,6 +191,10 @@ pub fn diagnostic() -> String {
 fn valid_quaternion(q: [f32; 4]) -> bool {
     q.iter().all(|v| v.is_finite()) && (0.8..=1.2).contains(&q.iter().map(|v| v * v).sum::<f32>())
 }
+/// # Safety
+///
+/// None beyond the FFI call: VirtualQuery only inspects `at` (it never dereferences it) and writes
+/// into the owned local `m`, for which all-zero is a valid value (invariant 6).
 pub(in crate::game) unsafe fn writable(at: usize, len: usize) -> bool {
     let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     VirtualQuery(at as *const _, &mut m, std::mem::size_of_val(&m)) != 0
@@ -186,6 +205,15 @@ pub(in crate::game) unsafe fn writable(at: usize, len: usize) -> bool {
             .checked_add(len)
             .is_some_and(|e| e <= m.BaseAddress as usize + m.RegionSize)
 }
+/// # Safety
+///
+/// A MinHook detour over the game's camera-to-actor rotation sync (invariant 4): only the game
+/// calls it, with that function's ABI, and `ORIGINAL` holds the trampoline stored before the hook
+/// was enabled; every path forwards to it except while freelook deliberately skips the sync.
+/// `player` is acted on only when it is the local player of a fresh HUD sample, the live local
+/// player object, whose dimension field at +0x1F0 is read with no check beyond `readable(player,
+/// 0x1C)`; `camera` is checked readable through 0x40 and its rotation writable before use, and
+/// poses go through `PoseView`.
 pub(in crate::game) unsafe extern "system" fn sync_hook(
     camera: usize,
     perspective: usize,
@@ -221,7 +249,7 @@ pub(in crate::game) unsafe extern "system" fn sync_hook(
                 return;
             };
             let _capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
-            let now = GetTickCount64();
+            let now = crate::platform::time::tick_ms();
             let freecam = crate::game::freecam::apply(camera, player, q, now);
             let wanted = freecam
                 || (now < UNTIL.load(Ordering::Acquire)

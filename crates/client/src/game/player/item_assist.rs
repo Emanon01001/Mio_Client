@@ -35,8 +35,7 @@ static TOOL_TRACE: Mutex<ToolTrace> = Mutex::new(ToolTrace {
 });
 pub fn tool_diagnostic() -> String {
     let t = TOOL_TRACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let age = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
-        .saturating_sub(t.at);
+    let age = crate::platform::time::tick_ms().saturating_sub(t.at);
     format!("autotool: {} age={}ms samples={} selections={} selected={} block={} requested={:?} actual={:?}",t.reason,age,t.samples,t.selections,t.selected+1,t.block.as_deref().unwrap_or("-"),t.requested.map(|s|s+1),t.actual.map(|s|s+1))
 }
 fn tool_trace(now: u64, selected: Option<usize>, hit: Result<&blocks::Look, &'static str>) {
@@ -244,6 +243,12 @@ fn best_tool(
         .max_by_key(|(_, v)| *v)
         .map(|(s, _)| s)
 }
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance and
+/// `player` the player of that callback (invariant 3). `instance` is passed to the verified
+/// use-button and slot-selection functions, which tolerate a missing local player; `player` is only
+/// read through validating helpers.
 unsafe fn finish(
     s: &mut State,
     instance: usize,
@@ -263,9 +268,11 @@ unsafe fn finish(
             && (if o.eating { &RESTORE } else { &TOOL_RESTORE }).load(Ordering::Relaxed)
             && selected == Some(o.slot)
             && (o.eating
-                || crate::game::durability_guard::restore_allowed(player, o.original, unsafe {
-                    windows_sys::Win32::System::SystemInformation::GetTickCount64()
-                }))
+                || crate::game::durability_guard::restore_allowed(
+                    player,
+                    o.original,
+                    crate::platform::time::tick_ms(),
+                ))
         {
             if o.eating {
                 items::select(instance, o.original);
@@ -322,6 +329,12 @@ fn mining_hit() -> Result<blocks::Look, &'static str> {
 }
 /// Run before vanilla's first destroy action: instant/creative breaks can
 /// remove the aimed block before the next input tick gets to inspect it.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update before the game's first destroy action, with
+/// `instance` and `player` from that callback (invariant 3). The player state and view matrix are
+/// read after readability checks, and the look and selection helpers validate their own reads.
 pub(in crate::game) unsafe fn before_attack(instance: usize, player: usize, now: u64) {
     if now >= TOOL.load(Ordering::Acquire) || inventory::screen_open() {
         return;
@@ -355,6 +368,12 @@ fn tool_finished(requested: bool, hit: Result<&blocks::Look, &str>) -> bool {
     // Keep the owned tool across that gap; combat and button release end it.
     !requested || matches!(hit, Err("entity in front of block"))
 }
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance and
+/// `player` the player of that callback (invariant 3). The player's world fields are read after
+/// `readable(player, 0x1C)`; hotbar reads go through `items`, and `instance` is passed only to the
+/// verified use-button and slot-selection functions (invariants 2 and 5).
 pub(in crate::game) unsafe fn sample(
     instance: usize,
     player: usize,

@@ -9,14 +9,12 @@ use crate::game::{
     read,
 };
 use crate::modules::entity_kind::{kind, Kind};
+use crate::platform::process_memory::copy_bytes;
+use crate::platform::time::tick_ms;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex,
-};
-use windows_sys::Win32::System::{
-    Diagnostics::Debug::ReadProcessMemory, SystemInformation::GetTickCount64,
-    Threading::GetCurrentProcess,
 };
 
 const OWNER_HASH: u32 = actors::type_hash("ActorOwnerComponent");
@@ -90,7 +88,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::defaul
 static EMPTY: LazyLock<Arc<Vec<PlayerSkin>>> = LazyLock::new(|| Arc::new(Vec::new()));
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 fn now() -> u64 {
-    unsafe { GetTickCount64() }
+    tick_ms()
 }
 
 pub(crate) fn available() -> Result<(), String> {
@@ -186,6 +184,12 @@ struct Image {
     pixels: usize,
     bytes: usize,
 }
+/// # Safety
+///
+/// Game thread, inside the callback in which `pool` was made (invariant 3). `entity` and `registry`
+/// need not be valid: the owner component comes from the validated pool, the actor is checked
+/// readable (through its skin reference and 0x1C) and must belong to `registry`/`entity`, and the
+/// skin reference and image are validated before they are read.
 unsafe fn image(
     m: &mut ReadBatch,
     pool: &PoolView,
@@ -210,6 +214,11 @@ unsafe fn image(
     let skin = read(reference);
     read_image(m, skin, fields)
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3), with `fields` the layout derived for this build
+/// (invariant 2). `skin` need not be valid: its fields up to the image header and the id string are
+/// checked readable, the id is copied by `string`, and the texture is validated by `read_texture`.
 unsafe fn read_image(m: &mut ReadBatch, skin: usize, fields: layout::Raw) -> Option<Image> {
     if !m.readable(skin, (fields.image + 0x30).max(fields.id + 32)) {
         return None;
@@ -223,6 +232,11 @@ unsafe fn read_image(m: &mut ReadBatch, skin: usize, fields: layout::Raw) -> Opt
     image.skin = skin;
     Some(image)
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3), with `fields` derived for this build: `derive_raw`
+/// enforces the blob's data and length words at +0x20/+0x28, inside the 0x30-byte header checked
+/// readable here. The pixel range is checked readable before it is reported.
 unsafe fn read_texture(m: &mut ReadBatch, address: usize, fields: layout::Raw) -> Option<Image> {
     if !m.readable(address, 0x30) || read::<u32>(address) != 4 {
         return None;
@@ -244,20 +258,11 @@ unsafe fn read_texture(m: &mut ReadBatch, address: usize, fields: layout::Raw) -
         bytes,
     })
 }
-unsafe fn copy_pixels(img: &Image) -> Result<Vec<u8>, String> {
+/// Copy within the callback that produced `img` so the address still refers
+/// to this skin. The copy returns an error if any bytes are unreadable.
+fn copy_pixels(img: &Image) -> Result<Vec<u8>, String> {
     let mut rgba = vec![0u8; img.bytes];
-    let mut copied = 0;
-    if ReadProcessMemory(
-        GetCurrentProcess(),
-        img.pixels as *const _,
-        rgba.as_mut_ptr().cast(),
-        rgba.len(),
-        &mut copied,
-    ) == 0
-        || copied != rgba.len()
-    {
-        return Err("スキン画像のコピーに失敗しました".into());
-    }
+    copy_bytes(img.pixels, 0, &mut rgba).ok_or("スキン画像のコピーに失敗しました")?;
     Ok(rgba)
 }
 struct Collection {
@@ -268,6 +273,11 @@ struct Collection {
     candidates: usize,
     rejected: usize,
 }
+/// # Safety
+///
+/// Game thread, inside the HUD callback that supplied `player` (invariant 3). `player` need not be
+/// valid: its first 0x1C bytes are checked readable, and the owner pool and each image are
+/// validated by `PoolView` and [`image`].
 unsafe fn collect(player: usize) -> Option<Collection> {
     let fields = layout::raw().ok()?;
     let mut m = ReadBatch::new();
@@ -340,6 +350,11 @@ unsafe fn collect(player: usize) -> Option<Collection> {
         rejected,
     })
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while `player` is the live local player (invariant
+/// 3). Its owner fields at +0x10/+0x18 are read only after [`collect`] returned `Some`, which
+/// required those 0x1C bytes to be readable.
 pub(in crate::game) unsafe fn sample(player: usize, at: u64) {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
@@ -587,6 +602,8 @@ mod tests {
         skin[17] = 32;
         skin[20] = pixels.as_ptr() as u64;
         skin[21] = pixels.len() as u64;
+        // SAFETY: `skin` and `pixels` are live locals laid out as a native skin (MSVC string, image
+        // header, blob); `read_image` validates every read.
         unsafe {
             let img = read_image(&mut ReadBatch::new(), base, FIELDS).unwrap();
             assert_eq!(
@@ -654,6 +671,9 @@ mod tests {
             pool[10] = pages.as_ptr() as usize;
             pool[11] = pool[10] + 8;
             let mut m = ReadBatch::new();
+            // SAFETY: `skin`, `pixels`, `reference`, `actor`, `components`, `pages`, `dense`,
+            // `sparse_page`, `sparse` and `pool` are live locals forming a fake owner pool and
+            // actor; the edits stay inside `actor`, and `image` validates every read.
             unsafe {
                 let owners = PoolView::new(&mut m, pool.as_ptr() as usize, 8).unwrap();
                 assert_eq!(

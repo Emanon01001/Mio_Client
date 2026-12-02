@@ -27,6 +27,11 @@ pub(in crate::game) fn renderer_player_vtable() -> usize {
 }
 
 /// A pointer to a live C++ object: readable, with a vtable inside the game image.
+///
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `addr` need not be valid: `len` bytes are checked
+/// readable before the vtable is read, and the vtable is only compared with the image range.
 unsafe fn object_vtable(addr: usize, len: usize) -> Option<usize> {
     if !readable(addr, len) {
         return None;
@@ -37,6 +42,12 @@ unsafe fn object_vtable(addr: usize, len: usize) -> Option<usize> {
 }
 
 /// Records the renderer objects' vtables for `camera()`.
+///
+/// # Safety
+///
+/// Game thread, inside the HUD callback that supplied `instance`, with `l` this build's layout
+/// (invariants 2 and 3). Each pointer is checked readable, with a vtable inside the main image,
+/// before its fields are read; only the two vtable values are kept.
 pub(in crate::game) unsafe fn learn_renderer(l: &Layout, instance: usize) {
     let found = (|| {
         if !readable(instance + l.level_renderer, 8) {
@@ -56,7 +67,12 @@ pub(in crate::game) unsafe fn learn_renderer(l: &Layout, instance: usize) {
 /// Reads an object pointer and checks it is alive: readable for `len` bytes
 /// and still carrying the vtable learned on the game thread.
 fn object(slot: usize, vtable: usize, len: usize) -> Option<usize> {
+    // SAFETY: Runs on the render thread. Every caller passes a `slot` inside a range it has just
+    // checked readable: the ClientInstance range checked in `camera`, or the LevelRenderer range
+    // checked by the previous `object` call.
     let addr: usize = unsafe { read(slot) };
+    // SAFETY: `addr` was checked readable for `len` (at least 8) bytes just before, on this thread,
+    // and `&&` stops before the read when that check fails.
     (vtable != 0 && readable(addr, len) && unsafe { read::<usize>(addr) } == vtable).then_some(addr)
 }
 
@@ -85,6 +101,13 @@ pub fn camera() -> Option<Camera> {
         l.camera_origin.max(l.projection_x).max(l.projection_y) + 12,
     )?;
     // A torn read of these plain floats only skews one frame.
+    // SAFETY: Render thread, outside invariant 3. The ClientInstance lives as long as the game and
+    // was checked readable through the view matrix, and the LevelRendererPlayer was just
+    // re-validated (readable through its furthest field, with the vtable learned on the game
+    // thread). The fields are plain floats, so a concurrent game write can only tear one frame,
+    // which the unit-vector check below rejects. An object freed and unmapped between that check
+    // and this read is not excluded; it needs a world transition inside this window, after which
+    // `fresh` stops the camera within a second.
     let (m, origin, scale_x, scale_y): ([f32; 12], [f32; 3], f32, f32) = unsafe {
         (
             read(instance + l.view_matrix),

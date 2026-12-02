@@ -4,6 +4,7 @@
 //! The render thread only records changes (never blocking: a busy lock skips
 //! the frame); the client worker writes the file once a change has settled
 //! and again at shutdown, through a temporary file and a rename.
+use crate::app::settings_file;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -55,7 +56,7 @@ impl Layout {
 }
 
 fn now() -> u64 {
-    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+    crate::platform::time::tick_ms()
 }
 
 fn sane(rect: Rect) -> bool {
@@ -68,10 +69,7 @@ fn sane(rect: Rect) -> bool {
 
 /// Reads the saved layout; a missing or unreadable file keeps the defaults.
 pub(crate) fn load(dir: &Path) {
-    let layout = std::fs::read_to_string(dir.join(FILE_NAME))
-        .ok()
-        .and_then(|text| toml::from_str::<Layout>(&text).ok())
-        .unwrap_or_default();
+    let layout = settings_file::load::<Layout>(&dir.join(FILE_NAME)).unwrap_or_default();
     let keep = |r: Option<Rect>| r.filter(|r| sane(*r));
     let layout = Layout {
         menu: keep(layout.menu),
@@ -127,7 +125,11 @@ pub(crate) fn observe(window: Window, position: [f32; 2], size: [f32; 2]) {
 /// change at once (shutdown).
 pub(crate) fn poll(dir: &Path, force: bool) {
     let layout = {
-        let Ok(mut state) = STATE.try_lock() else {
+        let mut state = if force {
+            STATE.lock().unwrap_or_else(|e| e.into_inner())
+        } else if let Ok(state) = STATE.try_lock() {
+            state
+        } else {
             return;
         };
         let due = state
@@ -144,19 +146,20 @@ pub(crate) fn poll(dir: &Path, force: bool) {
     };
     match write(dir, &layout) {
         Ok(()) => STATE.lock().unwrap_or_else(|e| e.into_inner()).written = layout,
-        Err(e) => crate::log!("ウィンドウの大きさを保存できません: {e}"),
+        Err(e) => {
+            STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .changed_at
+                .get_or_insert_with(now);
+            crate::log!("ウィンドウの大きさを保存できません: {e}");
+        }
     }
 }
 
 fn write(dir: &Path, layout: &Layout) -> Result<(), String> {
     let text = toml::to_string(layout).map_err(|e| e.to_string())?;
-    let path = dir.join(FILE_NAME);
-    let tmp = dir.join(format!("{FILE_NAME}.tmp"));
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    settings_file::replace(&dir.join(FILE_NAME), &text).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -238,5 +241,30 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         load(&std::env::temp_dir().join("mio-window-layout-none"));
+    }
+
+    #[test]
+    fn a_transient_save_failure_is_retried_without_another_window_change() {
+        let _serial = super::super::TEST_CONTEXT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("mio-window-retry-{}", std::process::id()));
+        let path = dir.join(FILE_NAME);
+        std::fs::create_dir_all(&path).unwrap();
+        load(&dir);
+        observe(Window::Menu, [100., 50.], [640., 720.]);
+        poll(&dir, true);
+        assert!(STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .changed_at
+            .is_some());
+        std::fs::remove_dir(&path).unwrap();
+        poll(&dir, true);
+        let saved: Layout = settings_file::load(&path).unwrap();
+        assert_eq!(saved.menu.unwrap().size, [640., 720.]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        load(&dir);
     }
 }

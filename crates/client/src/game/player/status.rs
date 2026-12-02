@@ -7,12 +7,12 @@ use crate::game::{
     memory::ReadBatch,
     metadata, patch, read, release,
 };
+use crate::platform::time::tick_ms;
 use crate::signatures::EFFECT_LAYOUT_SIGNATURE;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 const EFFECTS: u32 = type_hash("MobEffectsComponent");
 const STRIDE: usize = 0xa8;
@@ -54,8 +54,12 @@ pub fn available() -> Result<(), String> {
                 return Err(format!("status HUD requires {}", crate::game::SUPPORTED));
             }
             let at = patch::find(EFFECT_LAYOUT_SIGNATURE)?;
+            // SAFETY: `at` is the `EFFECT_LAYOUT_SIGNATURE` match inside the main image's mapped,
+            // read-only code; +3 is within the matched instruction bytes.
             if unsafe { read::<u32>(at + 3) } != STRIDE as u32
+                // SAFETY: as above; +17 is within the matched instruction bytes.
                 || unsafe { read::<u8>(at + 17) } != 38
+                // SAFETY: as above; +36 is within the matched instruction bytes.
                 || unsafe { read::<u8>(at + 36) } != 0x20
             {
                 return Err("unknown effect data layout".into());
@@ -65,6 +69,12 @@ pub fn available() -> Result<(), String> {
         .clone()
 }
 
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `component` (invariant 3). `component` need not
+/// be valid: its 24-byte vector header and then the whole element range are checked readable before
+/// any element is read, and the vector is accepted only with this build's element stride (invariant
+/// 2).
 unsafe fn effects(m: &mut ReadBatch, component: usize) -> Option<Arc<[Effect]>> {
     if !m.readable(component, 24) {
         return None;
@@ -110,6 +120,11 @@ unsafe fn effects(m: &mut ReadBatch, component: usize) -> Option<Arc<[Effect]>> 
     Some(Arc::from(out))
 }
 
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while `player` is the live local player (invariant
+/// 3). The player is checked readable through +0x1C before its registry and entity are read; the
+/// effect and metadata components are validated by `PoolView`, [`effects`] and `metadata::View`.
 pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
     if USERS.load(Ordering::Relaxed) == 0
         || now.saturating_sub(LAST.load(Ordering::Relaxed)) < INTERVAL
@@ -176,8 +191,7 @@ pub fn reading() -> Option<Reading> {
     }
     let slot = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot = slot.as_ref()?;
-    (unsafe { GetTickCount64() }.saturating_sub(snapshot.at) <= 1000)
-        .then(|| snapshot.reading.clone())
+    (tick_ms().saturating_sub(snapshot.at) <= 1000).then(|| snapshot.reading.clone())
 }
 pub(crate) fn reading_for_local(owner: (usize, u32)) -> Option<(u64, Reading)> {
     if USERS.load(Ordering::Relaxed) == 0 {
@@ -185,7 +199,7 @@ pub(crate) fn reading_for_local(owner: (usize, u32)) -> Option<(u64, Reading)> {
     }
     let guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     let value = guard.as_ref()?;
-    (value.owner == owner && unsafe { GetTickCount64() }.saturating_sub(value.at) <= 1000)
+    (value.owner == owner && tick_ms().saturating_sub(value.at) <= 1000)
         .then(|| (value.at, value.reading.clone()))
 }
 pub fn diagnostic() -> String {
@@ -220,6 +234,8 @@ mod tests {
     fn sparse_effect_slots_expiration_infinity_and_layout_validation() {
         let mut data = vec![0u64; 9 * STRIDE / 8];
         let at = data.as_mut_ptr() as usize + 8 * STRIDE;
+        // SAFETY: `at` is the start of the ninth element of the live `data` vector, which holds
+        // nine `STRIDE`-byte elements, so both writes stay inside it.
         unsafe {
             (at as *mut u32).write_unaligned(8);
             ((at + 4) as *mut i32).write_unaligned(7959);
@@ -230,6 +246,8 @@ mod tests {
             data.as_ptr() as usize + 9 * STRIDE,
         ];
         let mut m = ReadBatch::new();
+        // SAFETY: `data` and `header` are live locals forming a fake effect vector; the writes stay
+        // inside the ninth element, and `effects` validates every read.
         unsafe {
             assert_eq!(
                 effects(&mut m, header.as_ptr() as usize).unwrap().as_ref(),

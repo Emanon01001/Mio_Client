@@ -1884,10 +1884,13 @@ pub fn load(dir: &Path) -> Config {
 
 fn read(dir: &Path) -> Config {
     let path = dir.join(FILE_NAME);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::write(&path, DEFAULT_TEXT) {
+    let text = match super::settings_file::read(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            use std::io::Write;
+            match std::fs::File::create_new(&path)
+                .and_then(|mut file| file.write_all(DEFAULT_TEXT.as_bytes()))
+            {
                 Ok(()) => log!("created default config: {}", path.display()),
                 Err(e) => log!("could not write default config: {e}"),
             }

@@ -171,9 +171,18 @@ fn sneak_forward_option_and_sprint_interaction_use_native_movement_flags() {
 fn opening_menu_releases_owned_walk_and_sneak_without_repressing() {
     let _lock = INPUT_TEST_LOCK.lock().unwrap();
     static UPS: AtomicU64 = AtomicU64::new(0);
+    /// # Safety
+    ///
+    /// A stand-in for the MoveInputComponent lookup that returns its argument and dereferences
+    /// nothing.
     unsafe extern "system" fn movement(instance: usize) -> usize {
         instance
     }
+    /// # Safety
+    ///
+    /// `closure` must point at a `ButtonCapture` (its bit at +8 is read) and `instance` at a
+    /// writable fake component with its flags at +0x10; the test passes this module's static
+    /// captures and its live `component` array.
     unsafe extern "system" fn release(closure: *const c_void, _: *const u8, instance: usize) {
         let bit = read::<i32>(closure as usize + 8);
         let flags = (instance + 0x10) as *mut u32;
@@ -205,6 +214,9 @@ fn opening_menu_releases_owned_walk_and_sneak_without_repressing() {
         click: ClickClock { next: 0, epoch: 0 },
     };
     let native = Native { movement };
+    // SAFETY: `component` is a live 25-word local acting as both ClientInstance and
+    // MoveInputComponent (the stub `movement` returns it, and it is readable through +0x64); the
+    // stub release only clears bits in its flags word.
     unsafe {
         reconcile_movement(&native, instance, &mut state, None);
         reconcile_movement(&native, instance, &mut state, None);
@@ -222,15 +234,26 @@ fn console_clicks_never_reach_attack_and_existing_hold_is_released() {
     let _lock = INPUT_TEST_LOCK.lock().unwrap();
     static DOWNS: AtomicU64 = AtomicU64::new(0);
     static UPS: AtomicU64 = AtomicU64::new(0);
+    /// # Safety
+    ///
+    /// A stand-in for the attack-down invoker that ignores its arguments.
     unsafe extern "system" fn down(_: *const c_void, _: *const u8, _: usize) {
         DOWNS.fetch_add(1, Ordering::Relaxed);
     }
+    /// # Safety
+    ///
+    /// A stand-in for the attack-up invoker that ignores its arguments.
     unsafe extern "system" fn up(_: *const c_void, _: *const u8, _: usize) {
         UPS.fetch_add(1, Ordering::Relaxed);
     }
     let old_down = DOWN.swap(down as *const () as usize, Ordering::AcqRel);
     let old_up = UP.swap(up as *const () as usize, Ordering::AcqRel);
+    // SAFETY: `DOWN` points at the stub `down`, and no item helper is requested in this test, so
+    // `down_hook` never dereferences `instance` (1): it only forwards to the stub.
     let invoke_down = || unsafe { down_hook(std::ptr::null(), std::ptr::null(), 1) };
+    /// # Safety
+    ///
+    /// A stand-in for the use-permission check that ignores its argument.
     unsafe extern "system" fn use_allowed(_: usize) -> u8 {
         1
     }
@@ -241,10 +264,16 @@ fn console_clicks_never_reach_attack_and_existing_hold_is_released() {
     invoke_down();
     assert_eq!(DOWNS.load(Ordering::Relaxed), 1);
     assert!(HELD.load(Ordering::Acquire));
+    // SAFETY: `USE_ALLOWED` points at the stub `use_allowed`; the hook only forwards to it and
+    // compares `instance` (1), never dereferencing it.
     assert_eq!(unsafe { use_allowed_hook(1) }, 1);
 
     gui::MENU_OPEN.store(true, Ordering::Release);
+    // SAFETY: `USE_ALLOWED` points at the stub `use_allowed`; the hook only forwards to it and
+    // compares `instance` (1), never dereferencing it.
     assert_eq!(unsafe { use_allowed_hook(1) }, 0);
+    // SAFETY: `USE_ALLOWED` points at the stub `use_allowed`; the hook only forwards to it and
+    // compares `instance` (1), never dereferencing it.
     assert_eq!(with_use_scope(1, || unsafe { use_allowed_hook(1) }), 0);
     // Even double-click / repeated console presses must not reach vanilla.
     for _ in 0..3 {
@@ -252,6 +281,8 @@ fn console_clicks_never_reach_attack_and_existing_hold_is_released() {
     }
     assert_eq!(DOWNS.load(Ordering::Relaxed), 1);
     assert!(HELD.load(Ordering::Acquire));
+    // SAFETY: `UP` points at the stub `up`, so `release_attack` only calls the stub with the dummy
+    // `instance` (1).
     unsafe {
         release_attack(1, false, None);
         release_attack(1, false, None);
@@ -261,20 +292,27 @@ fn console_clicks_never_reach_attack_and_existing_hold_is_released() {
     invoke_down();
     assert!(!HELD.load(Ordering::Acquire));
     // Button-up still reaches vanilla while the console captures input.
+    // SAFETY: `UP` points at the stub `up`; the hook only forwards to it.
     unsafe { up_hook(std::ptr::null(), std::ptr::null(), 1) };
     assert_eq!(UPS.load(Ordering::Relaxed), 2);
 
     gui::MENU_OPEN.store(false, Ordering::Release);
+    // SAFETY: `USE_ALLOWED` points at the stub `use_allowed`; the hook only forwards to it and
+    // compares `instance` (1), never dereferencing it.
     assert_eq!(unsafe { use_allowed_hook(1) }, 1);
     invoke_down();
     assert_eq!(DOWNS.load(Ordering::Relaxed), 2);
+    // SAFETY: `UP` points at the stub `up`; the hook only forwards to it.
     unsafe { up_hook(std::ptr::null(), std::ptr::null(), 1) };
     // Shutdown must hand normal input back even before the final UI frame.
     gui::MENU_OPEN.store(true, Ordering::Release);
     gui::DORMANT.store(true, Ordering::Release);
+    // SAFETY: `USE_ALLOWED` points at the stub `use_allowed`; the hook only forwards to it and
+    // compares `instance` (1), never dereferencing it.
     assert_eq!(unsafe { use_allowed_hook(1) }, 1);
     invoke_down();
     assert_eq!(DOWNS.load(Ordering::Relaxed), 3);
+    // SAFETY: `UP` points at the stub `up`; the hook only forwards to it.
     unsafe { up_hook(std::ptr::null(), std::ptr::null(), 1) };
 
     gui::MENU_OPEN.store(false, Ordering::Release);
@@ -290,6 +328,9 @@ fn console_blocks_raw_and_legacy_motion_and_rebases_on_close() {
     let _lock = INPUT_TEST_LOCK.lock().unwrap();
     type MouseEvent = (u8, u8, [i16; 4], u8);
     static EVENTS: Mutex<Vec<MouseEvent>> = Mutex::new(Vec::new());
+    /// # Safety
+    ///
+    /// A stand-in for `MouseDevice::feed` that only records its arguments.
     unsafe extern "system" fn feed(
         _: usize,
         button: u8,
@@ -312,6 +353,8 @@ fn console_blocks_raw_and_legacy_motion_and_rebases_on_close() {
     let address = mouse.as_mut_ptr() as usize;
     let queued = [0u8; 40];
     let begin = queued.as_ptr() as usize;
+    // SAFETY: `mouse` is a live 64-byte local acting as a MouseDevice; the writes land at
+    // +0x10..+0x30, inside it, and point its event queue at the live local `queued`.
     unsafe {
         ((address + 0x18) as *mut usize).write_unaligned(begin);
         ((address + 0x20) as *mut usize).write_unaligned(begin + 40);
@@ -322,31 +365,45 @@ fn console_blocks_raw_and_legacy_motion_and_rebases_on_close() {
     gui::MENU_OPEN.store(true, Ordering::Release);
     for button in 0..=6 {
         for motion in 0..=1 {
+            // SAFETY: `address` is the live fake MouseDevice above (64 bytes, covering every field
+            // the hook touches up to +0x34), and `MOUSE_FEED` points at the stub `feed`.
             unsafe { mouse_feed_hook(address, button, 1, 900, 800, 17, -19, motion) };
         }
     }
     for delta in [120, (-120i8) as u8, 0] {
+        // SAFETY: `address` is the live fake MouseDevice above (64 bytes, covering every field the
+        // hook touches up to +0x34), and `MOUSE_FEED` points at the stub `feed`.
         unsafe { mouse_feed_hook(address, 4, delta, 900, 800, 0, 0, 0) };
     }
     assert!(EVENTS.lock().unwrap().is_empty());
     assert_eq!(mouse[4..6], [0, 0]);
     assert_eq!(mouse[6..8], [100, 200]);
+    // SAFETY: `address` is the live 64-byte fake MouseDevice; +0x20 is inside it.
     assert_eq!(unsafe { read::<usize>(address + 0x20) }, begin);
+    // SAFETY: `address` is the live 64-byte fake MouseDevice; +0x10..+0x17 is inside it.
     assert_eq!(unsafe { read::<[u8; 7]>(address + 0x10) }, [0; 7]);
     assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
 
     gui::MENU_OPEN.store(false, Ordering::Release);
     // A wheel packet has no new absolute position; rebase must wait for motion.
+    // SAFETY: `address` is the live fake MouseDevice above (64 bytes, covering every field the hook
+    // touches up to +0x34), and `MOUSE_FEED` points at the stub `feed`.
     unsafe { mouse_feed_hook(address, 4, 120, 0, 0, 0, 0, 0) };
     assert_eq!(MOUSE_REBASE.load(Ordering::Acquire), address);
+    // SAFETY: `address` is the live fake MouseDevice above (64 bytes, covering every field the hook
+    // touches up to +0x34), and `MOUSE_FEED` points at the stub `feed`.
     unsafe { mouse_feed_hook(address, 0, 0, 901, 802, 17, -19, 1) };
     assert_eq!(EVENTS.lock().unwrap()[1], (0, 0, [901, 802, 0, 0], 1));
     assert_eq!(mouse[2..4], [901, 802]);
     assert_eq!(mouse[6..8], [901, 802]);
+    // SAFETY: `address` is the live fake MouseDevice above (64 bytes, covering every field the hook
+    // touches up to +0x34), and `MOUSE_FEED` points at the stub `feed`.
     unsafe { mouse_feed_hook(address, 0, 0, 905, 799, 4, -3, 0) };
     assert_eq!(EVENTS.lock().unwrap()[2], (0, 0, [905, 799, 4, -3], 0));
     assert_eq!(MOUSE_REBASE.load(Ordering::Acquire), 0);
     for delta in [120, (-120i8) as u8] {
+        // SAFETY: `address` is the live fake MouseDevice above (64 bytes, covering every field the
+        // hook touches up to +0x34), and `MOUSE_FEED` points at the stub `feed`.
         unsafe { mouse_feed_hook(address, 4, delta, 905, 799, 0, 0, 0) };
     }
     assert_eq!(EVENTS.lock().unwrap()[3], (4, 120, [905, 799, 0, 0], 0));
@@ -356,6 +413,8 @@ fn console_blocks_raw_and_legacy_motion_and_rebases_on_close() {
     );
     gui::MENU_OPEN.store(true, Ordering::Release);
     gui::DORMANT.store(true, Ordering::Release);
+    // SAFETY: `address` is the live fake MouseDevice above (64 bytes, covering every field the hook
+    // touches up to +0x34), and `MOUSE_FEED` points at the stub `feed`.
     unsafe { mouse_feed_hook(address, 0, 0, 910, 811, 5, 12, 0) };
     assert_eq!(EVENTS.lock().unwrap()[5], (0, 0, [910, 811, 5, 12], 0));
     gui::MENU_OPEN.store(false, Ordering::Release);
@@ -381,6 +440,9 @@ fn attack_helper_preserves_all_arguments_and_native_result() {
     let _lock = INPUT_TEST_LOCK.lock().unwrap();
     use crate::game::weapon;
     static ARGS: Mutex<Option<(usize, usize, u8, usize)>> = Mutex::new(None);
+    /// # Safety
+    ///
+    /// A stand-in for the attack helper that only records its arguments.
     unsafe extern "system" fn original(
         mode: usize,
         target: usize,
@@ -392,6 +454,8 @@ fn attack_helper_preserves_all_arguments_and_native_result() {
     }
     let previous = weapon::ORIGINAL.swap(original as *const () as usize, Ordering::AcqRel);
     let point = [1., 2., 3.];
+    // SAFETY: `weapon::ORIGINAL` points at the stub `original`, and with no request active the hook
+    // only forwards `mode` 0 and the live `point` to it without dereferencing them.
     let result = unsafe { weapon::attack_hook(0, 0x1234, 7, &point) };
     weapon::ORIGINAL.store(previous, Ordering::Release);
     assert_eq!(result, 0xa5);

@@ -25,6 +25,9 @@ fn accessors() -> Result<Accessors, String> {
             let candidates = patch::find_all(METADATA_ACCESSORS_SIGNATURE, 16)?;
             let matching: Vec<_> = candidates
                 .into_iter()
+                // SAFETY: `at` is a `patch::find_all` match inside the main image's mapped,
+                // read-only code, and bytes +3 and +19 are within the matched getter pair, so both
+                // reads stay in mapped image memory.
                 .filter(|&at| unsafe { read::<u8>(at + 3) == 0x0a && read::<u8>(at + 19) == 8 })
                 .collect();
             if matching.len() != 1 {
@@ -45,6 +48,12 @@ pub(in crate::game) fn available() -> Result<(), String> {
     accessors().map(|_| ())
 }
 
+/// # Safety
+///
+/// Game thread, inside the current callback (invariant 3). `component` need not be valid: its item
+/// vector, the item pointer, the item's first 16 bytes and its vtable's first 24 bytes are each
+/// checked readable before being read, and an item is accepted only when its vtable holds this
+/// build's verified getters (invariant 2), so the getters are compared, never called.
 unsafe fn item(
     m: &mut ReadBatch,
     component: usize,
@@ -78,20 +87,38 @@ pub(in crate::game) struct View {
     methods: Accessors,
 }
 impl View {
+    /// # Safety
+    ///
+    /// Game thread, inside the callback in which this view was made (invariant 3). `entity` need
+    /// not be valid: the pool lookup and the data item are validated before any read.
     pub unsafe fn name(&self, m: &mut ReadBatch, entity: u32) -> Option<Arc<str>> {
         self.name_reusing(m, entity, None)
     }
+    /// # Safety
+    ///
+    /// Game thread, inside the callback in which this view was made (invariant 3). The pool lookup
+    /// and data item are validated, and the 8-byte owner id is read only after `readable(at, 24)`.
     pub unsafe fn owner(&self, m: &mut ReadBatch, entity: u32) -> Option<u64> {
         let component = self.pool.component(m, entity)?;
         let at = item(m, component, 5, 7, self.methods)?;
         m.readable(at, 24).then(|| read::<u64>(at + 16))
     }
+    /// # Safety
+    ///
+    /// Game thread, current callback (invariant 3); the view must not outlive it. `pool` need not
+    /// be valid: `PoolView::new` validates its vectors, and the accessors require the analyzed
+    /// build (invariant 2).
     pub unsafe fn new(m: &mut ReadBatch, pool: usize) -> Option<Self> {
         Some(Self {
             pool: PoolView::new(m, pool, SIZE)?,
             methods: accessors().ok()?,
         })
     }
+    /// # Safety
+    ///
+    /// Game thread, inside the callback in which this view was made (invariant 3). The pool lookup
+    /// and data item are validated, and the name is copied by `with_string`, which bounds and
+    /// checks the string before reading it.
     pub unsafe fn name_reusing(
         &self,
         m: &mut ReadBatch,
@@ -103,6 +130,11 @@ impl View {
         m.with_string(at + 16, 256, |s| shared_name(s, old))
             .flatten()
     }
+    /// # Safety
+    ///
+    /// Game thread, inside the callback in which this view was made (invariant 3). Each data item
+    /// is validated by `item`, which checks 16 readable bytes, so the `i16` at +12 is inside a
+    /// checked range.
     pub unsafe fn air(&self, m: &mut ReadBatch, entity: u32) -> Option<(i16, i16)> {
         let component = self.pool.component(m, entity)?;
         let current = read::<i16>(item(m, component, 7, 1, self.methods)? + 12);
@@ -179,6 +211,8 @@ mod tests {
         ];
         let component = header.as_ptr() as usize;
         let mut m = ReadBatch::new();
+        // SAFETY: `row`, `slots`, `header` and `vt` are live locals forming a fake item vector and
+        // vtable; the two writes stay inside `row`, and `item` only reads that fake structure.
         unsafe {
             (row.as_mut_ptr().cast::<u8>().add(8)).write(1);
             (row.as_mut_ptr().cast::<u8>().add(10).cast::<u16>()).write_unaligned(7);

@@ -19,10 +19,14 @@ pub(super) fn prepare() {
         let stats = patch::find(SOUND_DEBUG_SIGNATURE).ok()?;
         let init = patch::find(SOUND_INIT_SIGNATURE).ok()?;
         patch::find(SOUND_ENGINE_STATS_SIGNATURE).ok()?;
+        // SAFETY: GetModuleHandleW only looks up an already-loaded module by a valid,
+        // NUL-terminated wide name; it neither loads nor pins anything.
         let module = unsafe { GetModuleHandleW(windows_sys::core::w!("fmod.dll")) };
         if module.is_null() {
             return None;
         }
+        // SAFETY: `module` is the loaded fmod.dll and the name is a valid NUL-terminated C string;
+        // GetProcAddress only looks the export up.
         let entry = unsafe {
             GetProcAddress(
                 module,
@@ -34,12 +38,20 @@ pub(super) fn prepare() {
         Some(Native {
             stats,
             init,
+            // SAFETY: The export is FMOD's `System::getChannelsPlaying(int*, int*)`, a member
+            // function: `this` in rcx and the two out-pointers in rdx/r8, which is exactly the
+            // `Query` ABI it is transmuted to.
             query: unsafe {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(entry)
             },
         })
     });
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `at` need not be valid: it is checked readable
+/// before the pointer is read, and the pointer is returned only if `size` bytes behind it are
+/// readable.
 unsafe fn pointer(m: &mut ReadBatch, at: usize, size: usize) -> Option<usize> {
     if !m.readable(at, 8) {
         return None;
@@ -47,6 +59,13 @@ unsafe fn pointer(m: &mut ReadBatch, at: usize, size: usize) -> Option<usize> {
     let value = read::<usize>(at);
     m.readable(value, size).then_some(value)
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, with `client` from that callback (invariant 3), on
+/// an analyzed build (`NATIVE` needs `build_name`). Each link to the FMOD system is checked
+/// readable, and the SoundSystem vtable must hold this build's verified entries before the counter
+/// query runs; that class initializes FMOD with thread-safe flags, and the query writes into two
+/// owned `i32` locals (invariants 2, 5 and 6).
 pub(super) unsafe fn sample(client: usize) -> Option<(u32, u32)> {
     let n = NATIVE.get()?.as_ref()?;
     let mut m = ReadBatch::new();

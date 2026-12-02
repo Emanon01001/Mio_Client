@@ -9,6 +9,7 @@ mod scan;
 /// Minimap terrain (the top block of each column around the player).
 pub mod surface;
 use crate::log;
+use crate::platform::time::tick_ms;
 use scan::Scan;
 use std::collections::HashMap;
 use std::sync::{
@@ -16,7 +17,6 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 const MAX_MATCHES: usize = 4096;
 const MAX_READS: usize = 2048;
@@ -289,6 +289,12 @@ impl State {
             self.options.ores
         }
     }
+    /// # Safety
+    ///
+    /// Game thread, inside the HUD callback in which `binding` produced `source` (invariant 3):
+    /// `get` must be the verified BlockSource getter (invariant 2) and is called with that source
+    /// as `this`, as the game does (invariant 5). A non-null result is a block the getter just
+    /// returned; its name is read through [`block_name`], which validates every read.
     unsafe fn kind(&mut self, get: GetBlock, source: usize, position: &[i32; 3]) -> Option<Kind> {
         self.last_reads += 1;
         let block = get(source, position);
@@ -342,6 +348,10 @@ impl State {
         }
     }
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `address` need not be valid: it is checked readable
+/// for 8 bytes before the pointer is read.
 unsafe fn pointer(memory: &mut memory::ReadBatch, address: usize) -> Option<usize> {
     if !memory.readable(address, 8) {
         return None;
@@ -349,6 +359,11 @@ unsafe fn pointer(memory: &mut memory::ReadBatch, address: usize) -> Option<usiz
     let p: usize = read(address);
     (p != 0).then_some(p)
 }
+/// # Safety
+///
+/// Game thread, inside the callback in which the getter returned `block`, before any further native
+/// call (invariant 3). `block` need not be valid: the legacy-block pointer and the name string are
+/// both checked before being read.
 unsafe fn block_name(block: usize) -> Option<String> {
     if block == 0 {
         return None;
@@ -360,6 +375,12 @@ unsafe fn block_name(block: usize) -> Option<String> {
 }
 
 /// Read a specific live mining target on the game thread; never load chunks.
+///
+/// # Safety
+///
+/// Game thread, inside the HUD callback that supplied `player` (invariant 3). `player` need not be
+/// valid: [`binding`] validates the dimension, block source, vtable and getter before the verified
+/// getter is called with that source (invariants 2 and 5).
 pub(in crate::game) unsafe fn name_at(player: usize, position: [i32; 3]) -> Option<String> {
     let getter = *GET_BLOCK.get()?.as_ref().ok()?;
     let (world, source, min, max) = binding(player, getter)?;
@@ -405,6 +426,11 @@ fn ray_visible(
     }
     true
 }
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3). `player` need not be
+/// valid: [`binding`] validates the dimension, block source, vtable and getter before the verified
+/// getter is called with that source (invariants 2 and 5).
 pub(in crate::game) unsafe fn visible(player: usize, origin: [f32; 3], point: [f32; 3]) -> bool {
     let Some(Ok(&getter)) = GET_BLOCK.get().map(|v| v.as_ref()) else {
         return false;
@@ -431,6 +457,10 @@ pub(in crate::game) unsafe fn visible(player: usize, origin: [f32; 3], point: [f
     })
 }
 
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `player` need not be valid; see [`binding_at`]. The
+/// vtable and air-registry addresses come from this build's derived layout (invariant 2).
 unsafe fn binding(player: usize, getter: usize) -> Option<(World, usize, i32, i32)> {
     let base = image().0;
     let addresses = crate::game::layout::addresses();
@@ -444,6 +474,13 @@ unsafe fn binding(player: usize, getter: usize) -> Option<(World, usize, i32, i3
 
 /// Read all binding links afresh in one batch. No native calls are made while
 /// its protection checks are shared; no native pointers are cached between calls.
+///
+/// # Safety
+///
+/// Game thread, current callback (invariant 3); no native call may happen while `memory` is in use.
+/// None of the addresses need be valid: each pointer link is read only after a readability check,
+/// and the source is accepted only when its vtable is `source_vtable`, that vtable's getter slot is
+/// `getter`, and its dimension link points back.
 unsafe fn binding_at(
     player: usize,
     getter: usize,
@@ -543,6 +580,11 @@ fn full_support(name: &str) -> bool {
     .iter()
     .any(|s| name.ends_with(s))
 }
+/// # Safety
+///
+/// Game thread, inside the input callback that supplied `player` (invariant 3). `player` is checked
+/// readable through +0x1F8 and [`binding`] validates the block source before the verified getter is
+/// called with it (invariants 2 and 5).
 pub(in crate::game) unsafe fn edge_unsupported(
     player: usize,
     positions: &[[i32; 3]; 4],
@@ -569,11 +611,17 @@ pub(in crate::game) unsafe fn edge_unsupported(
 }
 
 /// Only called inside the HUD hook, while the local player/dimension are live.
+///
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while the local player and its dimension are live
+/// (invariant 3). [`binding`] validates the block source before the verified getter is called with
+/// it (invariants 2 and 5), and block names are read through [`block_name`].
 pub(in crate::game) unsafe fn sample(player: usize, center: [i32; 3]) {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let now = GetTickCount64();
+    let now = tick_ms();
     if now.saturating_sub(LAST_SAMPLE.load(Ordering::Relaxed)) < SAMPLE_INTERVAL_MS {
         return;
     }
@@ -659,7 +707,7 @@ pub(in crate::game) unsafe fn sample(player: usize, center: [i32; 3]) {
         }
         state.record(p, kind);
     }
-    let now = GetTickCount64();
+    let now = tick_ms();
     state.at = now;
     if now.saturating_sub(state.published) >= 100 {
         *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.publish(now));
@@ -673,7 +721,7 @@ pub fn snapshot() -> Option<Arc<Vec<Found>>> {
     }
     let guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.as_ref()?;
-    (s.options == settings() && unsafe { GetTickCount64() }.saturating_sub(s.at) < 1000)
+    (s.options == settings() && tick_ms().saturating_sub(s.at) < 1000)
         .then(|| Arc::clone(&s.blocks))
 }
 // --- The block under the crosshair ---------------------------------------------------
@@ -812,6 +860,11 @@ fn ray_blocks(origin: [f32; 3], direction: [f32; 3], reach: f32) -> Vec<([i32; 3
 }
 
 /// Only called inside the HUD hook, while the local player/dimension are live.
+///
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while the local player and its dimension are live
+/// (invariant 3); see [`sample_look`].
 pub(in crate::game) unsafe fn refresh_look(player: usize, eye: [f32; 3], forward: [f32; 3]) {
     if !look_wanted() {
         return;
@@ -819,8 +872,13 @@ pub(in crate::game) unsafe fn refresh_look(player: usize, eye: [f32; 3], forward
     LOOK_LAST.store(0, Ordering::Relaxed);
     sample_look(player, eye, forward);
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while the local player and its dimension are live
+/// (invariant 3). [`binding`] validates the block source before the verified getter is called with
+/// it along the ray (invariants 2 and 5), and names are read through [`block_name`].
 pub(in crate::game) unsafe fn sample_look(player: usize, eye: [f32; 3], forward: [f32; 3]) {
-    let now = GetTickCount64();
+    let now = tick_ms();
     let interval = if OUTLINE_ACTIVE.load(Ordering::Acquire) {
         16
     } else {
@@ -908,7 +966,7 @@ pub fn look() -> Option<Option<Look>> {
 pub(crate) fn outline_position() -> Option<[i32; 3]> {
     let guard = LOOK.try_lock().ok()?;
     let state = guard.as_ref()?;
-    let now = unsafe { GetTickCount64() };
+    let now = tick_ms();
     if !OUTLINE_ACTIVE.load(Ordering::Acquire)
         || state.at == 0
         || now.saturating_sub(state.at) > 120
@@ -925,7 +983,7 @@ pub(crate) fn look_ray() -> Option<LookRay> {
     }
     let guard = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.as_ref()?;
-    (state.at != 0 && unsafe { GetTickCount64() }.saturating_sub(state.at) < LOOK_MAX_AGE_MS)
+    (state.at != 0 && tick_ms().saturating_sub(state.at) < LOOK_MAX_AGE_MS)
         .then(|| state.ray.clone())
         .flatten()
 }
@@ -936,9 +994,7 @@ pub(crate) fn look_for_local(owner: (usize, u32)) -> Option<(u64, LookRay)> {
     let guard = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.as_ref()?;
     let ray = state.ray.as_ref()?;
-    (ray.owner == owner
-        && state.at != 0
-        && unsafe { GetTickCount64() }.saturating_sub(state.at) < LOOK_MAX_AGE_MS)
+    (ray.owner == owner && state.at != 0 && tick_ms().saturating_sub(state.at) < LOOK_MAX_AGE_MS)
         .then(|| (state.at, ray.clone()))
 }
 
@@ -954,7 +1010,7 @@ pub fn diagnostic() -> String {
             s.scan.center,
             s.options.radius,
             s.scan.cursor,
-            unsafe { GetTickCount64() }.saturating_sub(s.at),
+            tick_ms().saturating_sub(s.at),
             s.last_reads,
             s.last_us,
             SAMPLE_INTERVAL_MS,
@@ -987,6 +1043,8 @@ mod tests {
     }
     impl BindingFixture {
         fn new(bytes: usize) -> Self {
+            // SAFETY: Reserves and commits a fresh region of `bytes`, released by the fixture's
+            // drop.
             let allocation = unsafe {
                 VirtualAlloc(
                     std::ptr::null(),
@@ -1009,6 +1067,9 @@ mod tests {
                 player: base + 6 * step,
                 air: base + 7 * step,
             };
+            // SAFETY: Every write lands inside the fixture's own committed read-write allocation:
+            // each object starts on its own `bytes / 8` slice (at least 4 KiB), and no offset
+            // written reaches the next one.
             unsafe {
                 (f.vtable as *mut usize).add(2).write(0x1234);
                 (f.registry as *mut usize).write(base + 2 * step);
@@ -1025,12 +1086,17 @@ mod tests {
             }
             f
         }
+        /// # Safety
+        ///
+        /// `self` must still own its allocation (it does until drop); `binding_at` validates every
+        /// read.
         unsafe fn read(&self) -> Option<(World, usize, i32, i32)> {
             binding_at(self.player, 0x1234, self.vtable, self.registry)
         }
     }
     impl Drop for BindingFixture {
         fn drop(&mut self) {
+            // SAFETY: Releases the region this fixture reserved, once, when it drops.
             unsafe {
                 VirtualFree(self.allocation, 0, MEM_RELEASE);
             }
@@ -1040,6 +1106,8 @@ mod tests {
     #[test]
     fn block_binding_revalidates_owner_links_vtable_getter_and_height_limits() {
         let f = BindingFixture::new(64 * 1024);
+        // SAFETY: `f` owns the allocation behind every address used; the write lands at the
+        // player's +0x18 and the table's +0x240, inside their slices.
         unsafe {
             let first = f.read().unwrap();
             assert_eq!(
@@ -1093,6 +1161,8 @@ mod tests {
     #[test]
     fn block_binding_does_not_reuse_protection_checks_from_an_earlier_call() {
         let f = BindingFixture::new(64 * 1024);
+        // SAFETY: `f` owns the allocation; VirtualProtect changes only the dimension's page inside
+        // it, and `read` validates every access.
         unsafe {
             assert!(f.read().is_some());
             let mut old = 0;
@@ -1118,6 +1188,8 @@ mod tests {
         legacy[0xa8 / 8] = name.len();
         legacy[0xb0 / 8] = name.len();
         block[0x68 / 8] = legacy.as_ptr() as usize;
+        // SAFETY: `legacy`, `block` and `name` are live locals forming a fake block and legacy
+        // block; `block_name` validates each read, and the writes stay inside `legacy`.
         unsafe {
             assert_eq!(block_name(block.as_ptr() as usize).as_deref(), Some(name));
             assert!(block_name(0).is_none());
@@ -1133,12 +1205,17 @@ mod tests {
 
     #[test]
     fn unloaded_blocks_do_not_match_or_populate_the_type_cache() {
+        /// # Safety
+        ///
+        /// A stand-in for the native getter that ignores its arguments and never dereferences them.
         unsafe extern "system" fn unloaded(_: usize, _: *const [i32; 3]) -> usize {
             0
         }
         let _serial = CUSTOM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = State::new((1, 1, 2, 3, 4), settings(), [0; 3]);
         for _ in 0..256 {
+            // SAFETY: `unloaded` has the getter's ABI and ignores its arguments; `kind` returns
+            // before reading a block when the getter returns null.
             assert_eq!(unsafe { state.kind(unloaded, 0, &[0; 3]) }, None);
         }
         assert_eq!(state.last_reads, 256);
@@ -1146,7 +1223,15 @@ mod tests {
     }
 
     /// Frozen region-query binding path for the before/after native API benchmark.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be a live fixture: like the old code it froze, this reads the player's +0x10/+0x18
+    /// without a check, which the fixture's allocation covers.
     unsafe fn region_binding(f: &BindingFixture) -> Option<(World, usize, i32, i32)> {
+        /// # Safety
+        ///
+        /// `a` need not be valid: it is checked readable for 8 bytes before being read.
         unsafe fn old_pointer(a: usize) -> Option<usize> {
             if !readable(a, 8) {
                 return None;
@@ -1190,12 +1275,15 @@ mod tests {
     fn block_binding_cost() {
         use std::hint::black_box;
         let fixture = BindingFixture::new(256 * 1024 * 1024);
+        // SAFETY: `fixture` is a live fixture owning every address both binding paths read.
         let expected = unsafe { region_binding(&fixture) }.unwrap();
+        // SAFETY: `fixture` is a live fixture; `binding_at` validates every read.
         assert_eq!(unsafe { fixture.read() }, Some(expected));
         for fast in [false, true] {
             let mut times = Vec::new();
             for _ in 0..101 {
                 let start = Instant::now();
+                // SAFETY: `fixture` is a live fixture owning every address both binding paths read.
                 let got = unsafe {
                     if fast {
                         fixture.read()

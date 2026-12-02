@@ -10,10 +10,10 @@
 
 use super::{binding, block_name, ray_steps, GetBlock, World, FLUIDS, GET_BLOCK};
 use crate::game::{shared_boxes, Aabb};
+use crate::platform::time::tick_ms;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 /// Ticks simulated at most (10 seconds of flight).
 const MAX_TICKS: usize = 200;
@@ -339,18 +339,21 @@ pub fn flight() -> Option<Arc<Flight>> {
     }
     let guard = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
     let (at, revision, flight) = guard.as_ref()?;
-    current(*at, *revision, REVISION.load(Ordering::Acquire), unsafe {
-        GetTickCount64()
-    })
-    .then(|| Arc::clone(flight))
+    current(*at, *revision, REVISION.load(Ordering::Acquire), tick_ms()).then(|| Arc::clone(flight))
 }
 fn current(at: u64, revision: u64, wanted_revision: u64, now: u64) -> bool {
     revision == wanted_revision && now.saturating_sub(at) < MAX_AGE_MS
 }
 
 /// Only called inside the HUD hook, while the local player/dimension are live.
+///
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while the local player and its dimension are live
+/// (invariant 3). `binding` validates the block source before the verified getter is called with it
+/// along the path (invariants 2 and 5), and block names are read through `block_name`.
 pub(in crate::game) unsafe fn sample(player: usize, eye: [f32; 3], forward: [f32; 3]) {
-    let now = GetTickCount64();
+    let now = tick_ms();
     if now.saturating_sub(LAST.load(Ordering::Relaxed)) < INTERVAL_MS.load(Ordering::Relaxed) {
         return;
     }

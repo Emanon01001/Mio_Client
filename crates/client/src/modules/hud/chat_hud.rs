@@ -6,8 +6,8 @@
 use std::collections::VecDeque;
 
 use crate::api::{ChatDirection, ChatMessage};
+use crate::platform::time::tick_ms;
 use hudhook::imgui::Ui;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::modules::chat_log::{clean, truncate_chars, ChatCursor};
 use crate::modules::hud::origin;
@@ -274,7 +274,7 @@ impl Module for ChatHud {
         if !crate::modules::hud_view() && !crate::gui::captures_input() {
             return;
         }
-        let now = unsafe { GetTickCount64() };
+        let now = tick_ms();
         self.paint(ui, now);
     }
 }

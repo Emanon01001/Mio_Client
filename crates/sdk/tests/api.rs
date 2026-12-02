@@ -21,7 +21,7 @@ fn state_units_and_view_convention() {
     assert_eq!(game.player(), Err(Error::NoWorld));
     backend.publish(Some(World(10, 1)), Some(player()), true);
     let p = game.player().unwrap();
-    assert_eq!(p.horizontal_speed(), 5.);
+    assert!((p.horizontal_speed() - 5.).abs() < 1e-5);
     assert!((p.speed() - 29f32.sqrt()).abs() < 1e-6);
     assert!((p.direction().x + 1.).abs() < 1e-6);
     for yaw in [-179., -90., 0., 90., 179.] {
@@ -75,7 +75,7 @@ fn pause_world_change_and_detach_cancel_old_work() {
 }
 #[test]
 fn bounded_work_and_abandoned_native_commands() {
-    let (game, backend) = Bridge::new();
+    let (game, backend) = Bridge::with_clock(|| 0);
     backend.publish(Some(World(10, 1)), Some(player()), true);
     let first = game.click().unwrap();
     for _ in 1..128 {
@@ -148,4 +148,69 @@ fn atomic_frame_preserves_world_pause_and_completion_rules() {
         .publish_and_drain(Some(World(1, 2)), Some(player()), true)
         .is_empty());
     assert!(matches!(game.click(), Err(Error::Detached)));
+}
+
+#[test]
+fn normalizes_finite_vectors_whose_length_exceeds_f32() {
+    let normalized = Vec3::new(f32::MAX, f32::MAX, 0.).normalized().unwrap();
+    assert!((normalized.x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    assert_eq!(normalized.x, normalized.y);
+    assert_eq!(normalized.z, 0.);
+    assert!((normalized.length() - 1.).abs() < 1e-6);
+    for rejected in [f32::NAN, f32::INFINITY, 0., 1e-7] {
+        assert!(Vec3::new(rejected, 0., 0.).normalized().is_none());
+    }
+}
+
+#[test]
+fn disabling_the_backend_cancels_queued_requests_even_if_it_is_enabled_again() {
+    let (game, backend) = Bridge::with_clock(|| 0);
+    backend.publish(Some(World(1, 1)), Some(player()), true);
+    let receipt = game.set_velocity(Vec3::default()).unwrap();
+    let error = Error::Unavailable("not ready".into());
+    backend.commands_available(Err("not ready".into()));
+    assert_eq!(receipt.status(), Completion::Failed(error.clone()));
+    assert_eq!(game.click().unwrap_err(), error);
+    backend.commands_available(Ok(()));
+    assert!(backend.drain().is_empty());
+    assert!(game.click().is_ok());
+}
+
+#[test]
+fn an_incomplete_world_sample_cannot_leave_a_player_visible() {
+    let (game, backend) = Bridge::new();
+    backend.publish(Some(World(1, 1)), Some(player()), true);
+    assert!(game.player().is_ok());
+    backend.publish(None, Some(player()), true);
+    assert_eq!(game.player(), Err(Error::NoWorld));
+}
+
+#[test]
+fn host_clock_can_query_sdk_state_without_lock_recursion() {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        static HANDLE: RefCell<Option<Game>> = const { RefCell::new(None) };
+    }
+    fn clock() -> u64 {
+        HANDLE.with_borrow(|game| {
+            assert!(game.as_ref().unwrap().chat_since(0).is_ok());
+        });
+        123
+    }
+    let (sent, received) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let (game, backend) = Bridge::with_clock(clock);
+        backend.chat_available(Ok(()));
+        HANDLE.with_borrow_mut(|stored| *stored = Some(game.clone()));
+        backend.publish(Some(World(1, 1)), Some(player()), true);
+        assert_eq!(game.player().unwrap(), player());
+        assert!(backend.drain().is_empty());
+        HANDLE.with_borrow_mut(|stored| *stored = None);
+        sent.send(()).unwrap();
+    });
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
 }

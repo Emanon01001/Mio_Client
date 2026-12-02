@@ -10,6 +10,14 @@ use windows_sys::Win32::System::Memory::{
 
 /// Copy typed SDK data on the game thread. Invalid/retired worlds invalidate
 /// queued commands before any write or native action can run.
+///
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `instance` and `player` (invariant 3). Neither
+/// need be valid: the player's fields up to the furthest resolved offset, its state and bounds
+/// components and the view matrix are checked readable before being copied (the entity id at +0x18
+/// is inside the player range, whose resolved offsets reach far beyond it). Only owned values
+/// leave.
 pub(in crate::game) unsafe fn sdk_frame(
     instance: usize,
     player: usize,
@@ -56,6 +64,12 @@ pub(in crate::game) unsafe fn sdk_frame(
     crate::api::frame(world, snapshot, active)
 }
 
+/// # Safety
+///
+/// Game thread, inside the input update that supplied `player` (invariant 3), so the write cannot
+/// race the game's own movement code. `player` need not be valid: the state pointer is read only
+/// after a readability check, and the 12-byte velocity is written only into committed read-write
+/// memory that VirtualQuery and `readable` just confirmed.
 pub(in crate::game) unsafe fn sdk_velocity(
     player: usize,
     velocity: mio_sdk::Vec3,

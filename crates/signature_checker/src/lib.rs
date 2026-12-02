@@ -334,7 +334,17 @@ pub fn audit_bytes(data: &[u8], path: &Path) -> Result<Report, String> {
     })
 }
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+        options.security_qos_flags(SECURITY_IDENTIFICATION);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let before = file.metadata().map_err(|e| e.to_string())?;
     if !before.is_file() || before.len() > limit {
         return Err(format!(
@@ -360,7 +370,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 pub fn audit_file(path: &Path, baseline: Option<&Path>) -> Result<Report, String> {
     const LIMIT: u64 = 1024 * 1024 * 1024;
     let canonical = path.canonicalize().map_err(|e| e.to_string())?;
-    let mut report = match mapped::Mapped::open(path, LIMIT)? {
+    let mut report = match mapped::Mapped::open(&canonical, LIMIT)? {
         Some(view) => {
             let report = audit_bytes(view.bytes(), &canonical);
             // Unmapping a few hundred MB of touched pages takes tens of ms:
@@ -370,7 +380,7 @@ pub fn audit_file(path: &Path, baseline: Option<&Path>) -> Result<Report, String
                 .spawn(move || drop(view));
             report?
         }
-        None => audit_bytes(&read_bounded(path, LIMIT)?, &canonical)?,
+        None => audit_bytes(&read_bounded(&canonical, LIMIT)?, &canonical)?,
     };
     if let Some(path) = baseline {
         let previous: Report = serde_json::from_slice(&read_bounded(path, 8 * 1024 * 1024)?)

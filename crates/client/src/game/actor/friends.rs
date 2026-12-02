@@ -43,6 +43,13 @@ pub fn excludes(names: &[String], name: Option<&str>) -> bool {
 }
 /// Native pointers remain on the attack thread. Unknown player names are
 /// protected while rules are active; non-player targets remain unaffected.
+///
+/// # Safety
+///
+/// On the game thread inside the attack callback that supplied `player` and `target` (invariant 3).
+/// Neither need be valid: both are checked readable for 0x1C bytes before their registry and entity
+/// fields are read, and the type and metadata components are validated by `PoolView` and
+/// `metadata::View`.
 pub(in crate::game) unsafe fn excludes_actor(player: usize, target: usize) -> bool {
     let Some(names) = snapshot() else {
         return false;

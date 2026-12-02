@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::settings_file;
 use crate::input;
 use crate::log;
 
@@ -81,6 +82,8 @@ impl Store {
 /// The binds, and which of their keys were down at the last poll.
 pub struct Binds {
     path: Option<PathBuf>,
+    // A file that could not be loaded must not be replaced by the empty fallback.
+    write_error: Option<String>,
     store: Store,
     /// Keys held at the last poll, so a held key fires once.
     down: [u64; 4],
@@ -92,15 +95,15 @@ impl Binds {
     /// Loads the saved binds from `dir` (the DLL's folder).
     pub fn load(dir: &Path) -> Self {
         let path = dir.join(FILE_NAME);
-        let store = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+        let (store, write_error) = match settings_file::load::<Store>(&path) {
+            Ok(store) => (store, None),
+            Err(e) => {
                 log!(
                     "binds: {} is invalid ({e}) - starting empty",
                     path.display()
                 );
-                Store::default()
-            }),
-            Err(_) => Store::default(),
+                (Store::default(), Some(e))
+            }
         };
         let keys = store
             .list
@@ -109,6 +112,7 @@ impl Binds {
             .collect();
         Self {
             path: Some(path),
+            write_error,
             store,
             down: [0; 4],
             keys,
@@ -127,9 +131,16 @@ impl Binds {
         let Some(path) = &self.path else {
             return;
         };
+        if let Some(error) = &self.write_error {
+            log!(
+                "キー割り当てはこのセッションのみ有効です（元のファイルを保持）: {}: {error}",
+                path.display()
+            );
+            return;
+        }
         let result = toml::to_string(&self.store)
             .map_err(|e| e.to_string())
-            .and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string()));
+            .and_then(|text| settings_file::replace(path, &text).map_err(|e| e.to_string()));
         if let Err(e) = result {
             log!("キー割り当てを保存できません: {}: {e}", path.display());
         }
@@ -208,6 +219,7 @@ mod tests {
     fn binds() -> Binds {
         Binds {
             path: None,
+            write_error: None,
             store: Store::default(),
             down: [0; 4],
             keys: Vec::new(),
@@ -337,5 +349,20 @@ mod tests {
         assert_eq!(again.store, binds.store);
         assert_eq!(again.store.list[0].command, "coords copy");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_an_unreadable_file_keeps_the_original_bytes() {
+        let dir = std::env::temp_dir().join(format!("mio-invalid-binds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let original = b"[[bind]\nkey = 'F6'\ncommand =";
+        std::fs::write(&path, original).unwrap();
+        let mut binds = Binds::load(&dir);
+        binds.command("bind F7 list");
+        assert_eq!(binds.poll(|key| key == 0x76, true), ["list"]);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

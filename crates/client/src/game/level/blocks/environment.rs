@@ -1,6 +1,7 @@
 //! Optional F3-only biome and two-layer fluid reads on the game callback.
 use super::{binding, block_name, ray_steps, GetBlock, Look, LookRay, FLUIDS, GET_BLOCK};
 use crate::game::{build_name, layout::image, memory::ReadBatch, patch, read};
+use crate::platform::time::tick_ms;
 use crate::signatures::{
     BIOME_NAME_FIELD_SIGNATURE, GET_BIOME_SIGNATURE, GET_EXTRA_BLOCK_SIGNATURE,
 };
@@ -9,7 +10,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex, OnceLock,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 struct Native {
     biome: usize,
@@ -27,6 +27,11 @@ pub(crate) fn prepare() {
         })
     });
 }
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3). `player` need not be
+/// valid: `binding` validates the block source, and the returned getter is the verified BlockSource
+/// getter (invariant 2), to be called only with the returned source within this callback.
 unsafe fn source(player: usize) -> Option<(usize, i32, i32, GetBlock, usize)> {
     let getter = *GET_BLOCK.get()?.as_ref().ok()?;
     let (world, source, min, max) = binding(player, getter)?;
@@ -38,6 +43,12 @@ unsafe fn source(player: usize) -> Option<(usize, i32, i32, GetBlock, usize)> {
         world.4,
     ))
 }
+/// # Safety
+///
+/// Game thread, inside the callback in which `binding` produced `source`, and only on an analyzed
+/// build (callers require `NATIVE`, which needs `build_name`), where slot 0x148 of the verified
+/// BlockSource vtable is its chunk getter (invariants 2 and 5). The vtable and that slot must lie
+/// in the main image before the getter is called, and the returned chunk is only checked readable.
 unsafe fn loaded(m: &mut ReadBatch, source: usize, position: [i32; 3]) -> bool {
     let vt = read::<usize>(source);
     let (base, end) = image();
@@ -56,6 +67,12 @@ unsafe fn loaded(m: &mut ReadBatch, source: usize, position: [i32; 3]) -> bool {
     );
     m.readable(chunk, 8)
 }
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3), on an analyzed build
+/// (`NATIVE`). `binding` validates the block source, the chunk is confirmed loaded before the
+/// verified biome getter is called with it (invariants 2 and 5), and the biome object is checked
+/// readable through its name field before the name is copied.
 pub(crate) unsafe fn biome(player: usize, position: [i32; 3]) -> Option<String> {
     let n = NATIVE.get()?.as_ref()?;
     let (source, min, max, _, _) = source(player)?;
@@ -95,7 +112,7 @@ pub(crate) fn diagnostic() -> String {
     match g.as_ref() {
         Some((at, _, value)) => format!(
             "DebugHUD fluid age={}ms: {value:?}",
-            unsafe { GetTickCount64() }.saturating_sub(*at)
+            tick_ms().saturating_sub(*at)
         ),
         None => "DebugHUD fluid: no sample".into(),
     }
@@ -116,8 +133,7 @@ pub(crate) fn fluid(owner: (usize, u32)) -> Option<Option<Look>> {
     }
     let g = FLUID.lock().ok()?;
     let (at, token, value) = g.as_ref()?;
-    (*token == owner && unsafe { GetTickCount64() }.saturating_sub(*at) < 500)
-        .then(|| value.clone())
+    (*token == owner && tick_ms().saturating_sub(*at) < 500).then(|| value.clone())
 }
 fn trace_fluid(
     ray: &LookRay,
@@ -140,6 +156,13 @@ fn trace_fluid(
     }
     Some(None)
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, with `player` the live local player (invariant 3):
+/// its registry and entity fields (+0x10/+0x18) are read without a check, which every local player
+/// object covers. `binding` validates the block source, and its vtable's extra-block slot must
+/// equal the verified getter before both verified getters are called along the ray (invariants 2
+/// and 5).
 pub(in crate::game) unsafe fn sample_target(player: usize, now: u64) {
     if !TARGET.load(Ordering::Acquire) || now.saturating_sub(LAST.load(Ordering::Relaxed)) < 100 {
         return;

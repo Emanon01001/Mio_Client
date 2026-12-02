@@ -1,11 +1,11 @@
 //! Serviced only by the existing client worker. Game callbacks publish owned
 //! handoffs; UI only changes atomics / reads a short status string.
 use super::{auto_file, game, storage, surface};
+use crate::platform::time::tick_ms;
 use game::terrain_session::{self as sessions, Context, Entry, Snapshot};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 static REQUESTED: AtomicBool = AtomicBool::new(true);
 static INTERVAL: AtomicU64 = AtomicU64::new(30_000);
@@ -228,7 +228,7 @@ pub(super) fn start(root: &Path, cfg: &crate::config::WorldMap) {
     *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Engine::new(root.join("maps")));
 }
 pub(super) fn poll() {
-    let now = unsafe { GetTickCount64() };
+    let now = tick_ms();
     let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut engine) = guard.take() else {
         return;
@@ -255,7 +255,7 @@ pub(super) fn shutdown() {
         return;
     };
     if engine.active {
-        if let Err(e) = engine.finish(unsafe { GetTickCount64() }) {
+        if let Err(e) = engine.finish(tick_ms()) {
             crate::log!("WorldMap: 終了時の最終保存に失敗しました: {e}");
         }
         engine.stop();

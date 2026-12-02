@@ -1,8 +1,8 @@
 //! Native reads and committed-memory/vector validation.
+use crate::platform::process_memory::{copy_array, copy_bytes};
 use std::ffi::c_void;
-use std::mem::{size_of, MaybeUninit};
+use std::mem::size_of;
 use std::sync::OnceLock;
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
@@ -13,39 +13,36 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+/// # Safety
+///
+/// `addr` must point to `size_of::<T>()` readable bytes: confirmed by `readable`, `readable_span`
+/// or `ReadBatch::readable` for at least that width, or lying inside a range that was (invariant
+/// 1). Every bit pattern of those bytes must be a valid `T`; callers read integers, floats and
+/// addresses as `usize`. The read is unaligned, so no alignment is required.
 pub(crate) unsafe fn read<T: Copy>(addr: usize) -> T {
     (addr as *const T).read_unaligned()
 }
 
-/// Copy a small native field without directly dereferencing the source.
-/// Windows reports an unreadable range or partial copy as a failed sample.
-///
-/// Safety: every bit pattern in the source must be valid for `T`.
-pub(in crate::game) unsafe fn copy_field<T: Copy>(base: usize, offset: usize) -> Option<T> {
-    let addr = base.checked_add(offset)?;
-    let len = size_of::<T>();
-    if base == 0 || addr.checked_add(len).is_none() {
-        return None;
-    }
-    let mut value = MaybeUninit::<T>::uninit();
-    let mut copied = 0;
-    let ok = ReadProcessMemory(
-        GetCurrentProcess(),
-        addr as *const c_void,
-        value.as_mut_ptr().cast(),
-        len,
-        &mut copied,
-    );
-    if ok == 0 || copied != len {
-        return None;
-    }
-    Some(value.assume_init())
+pub(in crate::game) fn copy_address(base: usize, offset: usize) -> Option<usize> {
+    copy_array(base, offset).map(usize::from_ne_bytes)
+}
+
+pub(in crate::game) fn copy_f32(base: usize, offset: usize) -> Option<f32> {
+    copy_array(base, offset).map(f32::from_ne_bytes)
+}
+
+pub(in crate::game) fn copy_f32s<const N: usize>(base: usize, offset: usize) -> Option<[f32; N]> {
+    let mut bytes = [[0; size_of::<f32>()]; N];
+    copy_bytes(base, offset, bytes.as_flattened_mut())?;
+    Some(bytes.map(f32::from_ne_bytes))
 }
 
 /// Whether `len` bytes at `addr` are committed, readable memory.
 pub(crate) fn readable(addr: usize, len: usize) -> bool {
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut info = MEMORY_BASIC_INFORMATION::default();
     let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: VirtualQuery only inspects the address value (it never dereferences `addr`) and
+    // writes at most `size` bytes into the owned local `info` (invariant 6).
     if addr == 0 || unsafe { VirtualQuery(addr as *const c_void, &mut info, size) } == 0 {
         return false;
     }
@@ -64,8 +61,10 @@ pub(crate) fn readable_span(addr: usize, len: usize) -> bool {
     };
     let mut at = addr;
     while at < end {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut info = MEMORY_BASIC_INFORMATION::default();
         let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        // SAFETY: VirtualQuery only inspects the address value and writes at most `size` bytes into
+        // the owned local `info` (invariant 6).
         if unsafe { VirtualQuery(at as *const c_void, &mut info, size) } == 0
             || info.State != MEM_COMMIT
             || info.Protect
@@ -95,6 +94,7 @@ fn page_size() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
         let mut info = SYSTEM_INFO::default();
+        // SAFETY: GetSystemInfo writes one `SYSTEM_INFO` into the owned local `info` (invariant 6).
         unsafe { GetSystemInfo(&mut info) };
         info.dwPageSize as usize
     })
@@ -124,42 +124,61 @@ impl ReadBatch {
         self.queries
     }
 
-    /// Bounded MSVC string copy sharing this enumeration's region checks.
-    pub unsafe fn string(&mut self, address: usize, max_length: usize) -> Option<String> {
+    /// Bounded MSVC x64 string copy sharing this enumeration's region checks.
+    pub fn string(&mut self, address: usize, max_length: usize) -> Option<String> {
         self.with_string(address, max_length, str::to_owned)
     }
 
-    /// Validated text is borrowed only inside this callback on the game thread.
-    /// Valid UTF-8 needs no temporary allocation; invalid bytes retain the
-    /// existing lossy-decoding behavior. Never retain native string storage.
-    pub unsafe fn with_string<T>(
+    /// Decode the copied text inside the callback. Small strings use stack
+    /// storage, and invalid UTF-8 is decoded lossily.
+    pub fn with_string<T>(
         &mut self,
         address: usize,
         max_length: usize,
         use_text: impl FnOnce(&str) -> T,
     ) -> Option<T> {
+        self.with_string_bytes(address, max_length, |bytes| {
+            use_text(&String::from_utf8_lossy(bytes))
+        })
+    }
+
+    pub fn with_string_bytes<T>(
+        &mut self,
+        address: usize,
+        max_length: usize,
+        use_bytes: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
         if !self.readable(address, 32) {
             return None;
         }
-        let length: usize = read(address + 16);
-        let capacity: usize = read(address + 24);
+        let header: [u8; 32] = copy_array(address, 0)?;
+        let (words, _) = header.as_chunks::<8>();
+        let length = usize::try_from(u64::from_le_bytes(words[2])).ok()?;
+        let capacity = usize::try_from(u64::from_le_bytes(words[3])).ok()?;
         if length > capacity || length > max_length || (capacity < 16 && capacity != 15) {
             return None;
         }
         if length == 0 {
-            return Some(use_text(""));
+            return Some(use_bytes(&[]));
         }
-        let data = if capacity >= 16 {
-            read::<usize>(address)
-        } else {
-            address
-        };
+        if capacity == 15 {
+            return Some(use_bytes(&header[..length]));
+        }
+        let data = usize::try_from(u64::from_le_bytes(words[0])).ok()?;
         if !self.readable(data, length) {
             return None;
         }
-        Some(use_text(&String::from_utf8_lossy(
-            std::slice::from_raw_parts(data as *const u8, length),
-        )))
+        let mut stack = [0u8; 256];
+        let mut heap = Vec::new();
+        let bytes = if let Some(bytes) = stack.get_mut(..length) {
+            bytes
+        } else {
+            heap.try_reserve_exact(length).ok()?;
+            heap.resize(length, 0);
+            &mut heap
+        };
+        copy_bytes(data, 0, bytes)?;
+        Some(use_bytes(bytes))
     }
     pub fn readable(&mut self, addr: usize, len: usize) -> bool {
         let Some(last) = addr.checked_add(len) else {
@@ -182,8 +201,10 @@ impl ReadBatch {
         if self.resident_range(addr, len) {
             return true;
         }
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut info = MEMORY_BASIC_INFORMATION::default();
         self.queries += 1;
+        // SAFETY: VirtualQuery only inspects the address value and writes at most
+        // `size_of_val(&info)` bytes into the owned local `info` (invariant 6).
         if unsafe {
             VirtualQuery(
                 addr as *const c_void,
@@ -231,6 +252,9 @@ impl ReadBatch {
             return true;
         }
         self.queries += 1;
+        // SAFETY: QueryWorkingSetEx reads the `missing` VirtualAddress fields filled above and
+        // writes their attributes back into the owned `entries` array, whose used byte length is
+        // what we pass (invariant 6).
         let ok = unsafe {
             K32QueryWorkingSetEx(
                 GetCurrentProcess(),
@@ -241,6 +265,9 @@ impl ReadBatch {
         if ok == 0
             || entries[..missing]
                 .iter()
+                // SAFETY: `VirtualAttributes` is a union of a `usize` and bitfield views of that
+                // same word, so reading `Flags` is valid for any bits; QueryWorkingSetEx has just
+                // filled it.
                 .any(|entry| !resident_readable(unsafe { entry.VirtualAttributes.Flags }))
         {
             return false;
@@ -251,29 +278,37 @@ impl ReadBatch {
         }
         true
     }
-    pub unsafe fn span(&mut self, address: usize, element: usize) -> Option<(usize, usize)> {
-        if !self.readable(address, 16) {
-            return None;
-        }
-        let (begin, end) = (read::<usize>(address), read::<usize>(address + 8));
-        (end >= begin && (end - begin) % element == 0 && self.readable(begin, end - begin))
-            .then_some((begin, end))
+    /// Copies the vector header and checks the resulting element range.
+    pub fn span(&mut self, address: usize, element: usize) -> Option<(usize, usize)> {
+        vector_span(address, element, |addr, len| self.readable(addr, len))
     }
 }
 
-/// A readable (begin, end) pointer pair, as the first two words of a
-/// std::vector whose elements are `element` bytes.
-pub(in crate::game) unsafe fn span(addr: usize, element: usize) -> Option<(usize, usize)> {
-    if !readable(addr, 16) {
+/// Copies the vector header and checks its range. Callers that dereference
+/// the elements still need to establish their lifetime.
+pub(in crate::game) fn span(addr: usize, element: usize) -> Option<(usize, usize)> {
+    vector_span(addr, element, readable)
+}
+
+fn vector_span(
+    address: usize,
+    element: usize,
+    mut readable_range: impl FnMut(usize, usize) -> bool,
+) -> Option<(usize, usize)> {
+    const WORD: usize = size_of::<usize>();
+    if element == 0 || !readable_range(address, 2 * WORD) {
         return None;
     }
-    let (begin, end): (usize, usize) = (read(addr), read(addr + 8));
-    let ok = end >= begin && (end - begin) % element == 0 && readable(begin, end - begin);
-    ok.then_some((begin, end))
+    let header: [u8; 2 * WORD] = copy_array(address, 0)?;
+    let (words, _) = header.as_chunks::<WORD>();
+    let begin = usize::from_ne_bytes(words[0]);
+    let end = usize::from_ne_bytes(words[1]);
+    let length = end.checked_sub(begin)?;
+    (length.is_multiple_of(element) && readable_range(begin, length)).then_some((begin, end))
 }
 
-/// An owned copy of an MSVC x64 std::string, bounded before dereferencing it.
-pub(crate) unsafe fn string(address: usize, max_length: usize) -> Option<String> {
+/// An owned, bounded copy of an MSVC x64 std::string.
+pub(crate) fn string(address: usize, max_length: usize) -> Option<String> {
     ReadBatch::new().string(address, max_length)
 }
 
@@ -284,70 +319,108 @@ mod tests {
         VirtualAlloc, VirtualFree, VirtualProtect, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS,
     };
     #[test]
-    fn copy_field_handles_invalid_addresses_and_overflow() {
-        let values = [1u32, 42];
-        let base = values.as_ptr() as usize;
-        unsafe {
-            assert_eq!(copy_field::<u32>(base, 4), Some(42));
-            assert_eq!(copy_field::<u32>(0, 4), None);
-            assert_eq!(copy_field::<u32>(usize::MAX, 1), None);
-            assert_eq!(copy_field::<u32>(usize::MAX - 1, 0), None);
-            assert_eq!(copy_field::<u32>(1, 0), None);
-        }
+    fn vector_span_rejects_invalid_stride_and_range() {
+        let values = [1u32, 2];
+        let begin = values.as_ptr() as usize;
+        let end = begin + std::mem::size_of_val(&values);
+        let header = [begin, end];
+        let address = header.as_ptr() as usize;
+        assert_eq!(span(address, 4), Some((begin, end)));
+        assert_eq!(ReadBatch::new().span(address, 4), Some((begin, end)));
+        assert_eq!(span(address, 0), None);
+        assert_eq!(span(address, 3), None);
+        let reversed = [end, begin];
+        assert_eq!(span(reversed.as_ptr() as usize, 4), None);
     }
 
     #[test]
-    fn copy_field_rejects_a_partial_copy_across_an_inaccessible_page() {
+    fn copy_bytes_handles_invalid_addresses_and_overflow() {
+        let values = [1.0f32, 42.0, -3.0];
+        let base = values.as_ptr() as usize;
+        assert_eq!(copy_f32(base, 4), Some(42.0));
+        assert_eq!(copy_f32s::<2>(base, 4), Some([42.0, -3.0]));
+        assert_eq!(copy_f32(0, 4), None);
+        assert_eq!(copy_f32(usize::MAX, 1), None);
+        assert_eq!(copy_f32(usize::MAX - 1, 0), None);
+        assert_eq!(copy_f32(1, 0), None);
+        let address = base.to_ne_bytes();
+        assert_eq!(copy_address(address.as_ptr() as usize, 0), Some(base));
+    }
+
+    #[test]
+    fn copy_bytes_rejects_a_partial_copy_across_an_inaccessible_page() {
         let size = page_size();
         let allocation = Pages::new(size * 2);
         allocation.protect(size, PAGE_NOACCESS);
         let base = allocation.base();
-        unsafe {
-            assert_eq!(copy_field::<u32>(base, size - 4), Some(0));
-            assert_eq!(copy_field::<u64>(base, size - 4), None);
-            assert_eq!(copy_field::<u32>(base, size), None);
-        }
+        assert_eq!(copy_f32(base, size - 4), Some(0.0));
+        assert_eq!(copy_f32s::<2>(base, size - 4), None);
+        assert_eq!(copy_f32(base, size), None);
     }
 
     #[test]
     fn strings_copy_inline_and_heap_data_and_validate_capacity_and_bounds() {
-        let mut inline = [0u64; 4];
-        let mut heap = [0u64; 4];
+        let mut inline = [0u8; 32];
         let text = "a player name that exceeds inline capacity";
         let mut m = ReadBatch::new();
+        inline[..5].copy_from_slice(b"Steve");
+        inline[16] = 5;
+        inline[24] = 15;
+        assert_eq!(m.string(inline.as_ptr() as usize, 64), Some("Steve".into()));
+        let heap = [
+            text.as_ptr() as u64,
+            0,
+            text.len() as u64,
+            text.len() as u64,
+        ];
+        assert_eq!(m.string(heap.as_ptr() as usize, 64), Some(text.into()));
+        assert_eq!(m.string(heap.as_ptr() as usize, 8), None);
+        inline[24] = 4;
+        assert_eq!(m.string(inline.as_ptr() as usize, 64), None);
+        assert_eq!(m.string(0, 64), None);
+        inline[16] = 1;
+        inline[24] = 15;
+        inline[0] = 0xff;
+        assert_eq!(
+            m.with_string(inline.as_ptr() as usize, 64, str::to_owned),
+            Some("�".into())
+        );
+    }
+
+    #[test]
+    fn string_copy_still_checks_memory_after_a_cached_page_check() {
+        let size = page_size();
+        let allocation = Pages::new(size);
+        let text = "x".repeat(300);
+        let length = text.len();
+        let mut memory = ReadBatch::new();
+        let base = allocation.base();
+        // SAFETY: The allocation owns a read-write page, and the text fits.
         unsafe {
-            let bytes = inline.as_mut_ptr().cast::<u8>();
-            std::ptr::copy_nonoverlapping(b"Steve".as_ptr(), bytes, 5);
-            inline[2] = 5;
-            inline[3] = 15;
-            assert_eq!(m.string(inline.as_ptr() as usize, 64), Some("Steve".into()));
-            heap[0] = text.as_ptr() as u64;
-            heap[2] = text.len() as u64;
-            heap[3] = text.len() as u64;
-            assert_eq!(m.string(heap.as_ptr() as usize, 64), Some(text.into()));
-            assert_eq!(m.string(heap.as_ptr() as usize, 8), None);
-            inline[3] = 4;
-            assert_eq!(m.string(inline.as_ptr() as usize, 64), None);
-            assert_eq!(m.string(0, 64), None);
-            inline[2] = 1;
-            inline[3] = 15;
-            (inline.as_mut_ptr() as *mut u8).write(0xff);
-            assert_eq!(
-                m.with_string(inline.as_ptr() as usize, 64, str::to_owned),
-                Some("�".into())
-            );
+            std::ptr::copy_nonoverlapping(text.as_ptr(), base as *mut u8, length);
         }
+        let header = [base as u64, 0, length as u64, length as u64];
+        let address = header.as_ptr() as usize;
+        assert_eq!(memory.string(address, length), Some(text));
+        allocation.protect(0, PAGE_NOACCESS);
+        assert!(
+            memory.readable(base, length),
+            "the batch caches page checks"
+        );
+        assert_eq!(memory.string(address, length), None);
     }
     #[test]
     fn batch_respects_region_boundaries_and_is_not_reused_between_scans() {
         struct Allocation(*mut c_void);
         impl Drop for Allocation {
             fn drop(&mut self) {
+                // SAFETY: Releases the region this guard reserved, once, when it drops.
                 unsafe {
                     VirtualFree(self.0, 0, MEM_RELEASE);
                 }
             }
         }
+        // SAFETY: Reserves and commits a fresh 8 KiB region, released by `Allocation`'s drop.
         let allocation = Allocation(unsafe {
             VirtualAlloc(
                 std::ptr::null(),
@@ -360,6 +433,7 @@ mod tests {
         let base = allocation.0 as usize;
         let mut previous = 0;
         assert_ne!(
+            // SAFETY: Changes the protection of the second page of our own allocation only.
             unsafe {
                 VirtualProtect(
                     (base + 4096) as *const c_void,
@@ -383,6 +457,7 @@ mod tests {
             assert!(!memory.readable(usize::MAX, 8));
         }
         assert_ne!(
+            // SAFETY: Changes the protection of the first page of our own allocation only.
             unsafe { VirtualProtect(allocation.0, 4096, PAGE_NOACCESS, &mut previous) },
             0
         );
@@ -409,6 +484,7 @@ mod tests {
     struct Pages(*mut c_void);
     impl Pages {
         fn new(bytes: usize) -> Self {
+            // SAFETY: Reserves and commits a fresh region of `bytes`, released by `Pages`' drop.
             let p = Self(unsafe {
                 VirtualAlloc(
                     std::ptr::null(),
@@ -426,6 +502,8 @@ mod tests {
         fn protect(&self, offset: usize, protection: u32) {
             let mut previous = 0;
             assert_ne!(
+                // SAFETY: Re-protects one page inside our own allocation; every caller passes an
+                // `offset` within it.
                 unsafe {
                     VirtualProtect(
                         (self.base() + offset) as *const c_void,
@@ -440,6 +518,7 @@ mod tests {
     }
     impl Drop for Pages {
         fn drop(&mut self) {
+            // SAFETY: Releases the region this guard reserved, once, when it drops.
             unsafe {
                 VirtualFree(self.0, 0, MEM_RELEASE);
             }
@@ -451,6 +530,8 @@ mod tests {
         let allocation = Pages::new(size * 5);
         let base = allocation.base();
         for i in 0..5 {
+            // SAFETY: Writes one byte into each of the five committed read-write pages of our own
+            // allocation.
             unsafe {
                 ((base + i * size) as *mut u8).write_volatile(7);
             }
@@ -472,6 +553,8 @@ mod tests {
         assert!(m.readable(base + size * 4, 1));
         let mut info = MEMORY_BASIC_INFORMATION::default();
         assert_ne!(
+            // SAFETY: VirtualQuery writes at most `size_of_val(&info)` bytes into the owned local
+            // `info`.
             unsafe {
                 VirtualQuery(
                     (base + size * 3) as *const c_void,
@@ -502,6 +585,8 @@ mod tests {
             .map(|i| allocation.base() + (i * 1957 + 17) * 1024)
             .collect();
         for &a in &addresses {
+            // SAFETY: Writes one byte inside our own committed allocation; every address is below
+            // 96 * 1957 KiB + 17 KiB, well inside its 256 MiB.
             unsafe {
                 (a as *mut u8).write_volatile(1);
             }

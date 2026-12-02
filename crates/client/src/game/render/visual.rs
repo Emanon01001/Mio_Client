@@ -13,9 +13,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use crate::platform::time::tick_ms;
 use hudhook::mh::{MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_Initialize, MH_STATUS};
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::Sleep;
 
 use crate::game::layout::image;
@@ -30,11 +30,11 @@ use crate::compatibility::option_id_after;
 
 fn find_gamma() -> Result<usize, String> {
     let anchor = patch::find(GAMMA_NAME_ANCHOR).map_err(|e| format!("gamma option name: {e}"))?;
-    // The anchor is a match inside the mapped image's code, so the bytes after
-    // it are readable up to the image's end. (`memory::readable` is for data:
-    // it rejects execute-read pages.)
     let (_, image_end) = image();
     let window = GAMMA_ID_WINDOW.min(image_end.saturating_sub(anchor));
+    // SAFETY: the anchor is a match inside the mapped image's code, so the bytes after it are
+    // readable up to the image's end, and `window` stops there. (`memory::readable` is for
+    // data: it rejects execute-read pages.)
     let code = unsafe { std::slice::from_raw_parts(anchor as *const u8, window) };
     let id = option_id_after(code).ok_or("gamma option id not found")?;
     patch::find_filled(
@@ -53,6 +53,9 @@ fn find_sensitivity() -> Result<usize, String> {
         if anchor + 17 > end {
             continue;
         }
+        // SAFETY: `anchor` is a `SENSITIVITY_NAME_ANCHOR` match in the main image's mapped,
+        // read-only code with at least 17 bytes before the image end (checked above), so the
+        // displacement at +3..+7 is inside the image.
         let displacement = unsafe { ((anchor + 3) as *const i32).read_unaligned() };
         let Some(name) = (anchor + 7).checked_add_signed(displacement as isize) else {
             continue;
@@ -60,12 +63,16 @@ fn find_sensitivity() -> Result<usize, String> {
         if name < base || name + 16 > end {
             continue;
         }
+        // SAFETY: `name..name + 16` was just checked to lie inside the main image, which is mapped
+        // for the process lifetime; the bytes are only compared.
         let text = unsafe { std::slice::from_raw_parts(name as *const u8, 16) };
         // The anchor constructs the last character ('2') as an immediate.
         if text != &SENSITIVITY_NAME[..16] {
             continue;
         }
         let code =
+            // SAFETY: `anchor` is inside the main image and the length is capped at the image end,
+            // so the slice covers mapped, read-only image memory for its whole length.
             unsafe { std::slice::from_raw_parts(anchor as *const u8, 0x200.min(end - anchor)) };
         if let Some(id) = option_id_after(code) {
             options.push(id);
@@ -124,6 +131,11 @@ impl Hook {
             return Ok(());
         }
         let target = self.target(find)? as *mut c_void;
+        // SAFETY: `target` is the function `find` located by signature on this build (invariant 2),
+        // and every caller pairs a `Hook` with its own detour in this file, declared with that
+        // function's ABI (`FOV`/`fov_detour`, `SENSITIVITY`/`sensitivity_detour`,
+        // `GAMMA`/`gamma_detour`). The trampoline is stored in `original` before `MH_EnableHook`
+        // makes the detour reachable, and `switching` serializes enable and disable (invariant 4).
         unsafe {
             if on {
                 if self.original.load(Ordering::Acquire) == 0 {
@@ -157,6 +169,7 @@ impl Hook {
             if self.in_flight.load(Ordering::SeqCst) == 0 {
                 return true;
             }
+            // SAFETY: Sleep takes a plain millisecond count and has no other preconditions.
             unsafe { Sleep(1) };
         }
         false
@@ -275,6 +288,8 @@ fn precise_us() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let frequency = *FREQUENCY.get_or_init(|| {
         let mut value = 0;
+        // SAFETY: QueryPerformanceFrequency writes one `i64` into the owned local `value`
+        // (invariant 6).
         unsafe {
             QueryPerformanceFrequency(&mut value);
         }
@@ -328,6 +343,11 @@ fn zoomed(fov: f32, factor: f32) -> f32 {
     (fov / factor).max(MIN_FOV.min(fov))
 }
 
+/// # Safety
+///
+/// A MinHook detour over the game's getFov (invariant 4): only the game calls it, with that
+/// function's ABI, and `FOV.original` holds the trampoline stored before the hook was enabled.
+/// `this` is passed through to the original unchanged and never dereferenced here.
 unsafe extern "system" fn fov_detour(this: *mut c_void, partial: f32, apply_effects: u8) -> f32 {
     let _in_flight = InFlight::enter(&FOV.in_flight);
     let original: FovFn = std::mem::transmute(FOV.original.load(Ordering::Acquire));
@@ -344,7 +364,7 @@ unsafe extern "system" fn fov_detour(this: *mut c_void, partial: f32, apply_effe
     let returned = zoomed(fov, factor);
     store_f32(&ZOOM_APPLIED, factor);
     store_f32(&FOV_RETURNED, returned);
-    FOV_AT.store(GetTickCount64(), Ordering::Relaxed);
+    FOV_AT.store(tick_ms(), Ordering::Relaxed);
     returned
 }
 
@@ -361,7 +381,7 @@ fn zoom_values() -> (f32, f32) {
             && !crate::gui::captures_input()
             && crate::input::is_foreground()
             && crate::input::key_down(ZOOM_HOLD_KEY.load(Ordering::Relaxed) as u16),
-        unsafe { GetTickCount64() }.saturating_sub(ZOOM_INPUT_AT.load(Ordering::Acquire)),
+        tick_ms().saturating_sub(ZOOM_INPUT_AT.load(Ordering::Acquire)),
     );
     let now = precise_us();
     let state = {
@@ -454,7 +474,7 @@ pub fn set_fov_override(degrees: f32) {
 
 /// Zooms in while `on` (eased); needs the hook installed.
 pub fn set_zooming(on: bool) {
-    ZOOM_INPUT_AT.store(unsafe { GetTickCount64() }, Ordering::Release);
+    ZOOM_INPUT_AT.store(tick_ms(), Ordering::Release);
     if ZOOMING.swap(on, Ordering::AcqRel) != on {
         ZOOM.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -509,7 +529,7 @@ pub fn zoom_stats() -> (u64, f32, f32) {
 pub fn diagnostic() -> String {
     let current = zoom_values().0;
     let state = *ZOOM.lock().unwrap_or_else(|e| e.into_inner());
-    let now = unsafe { GetTickCount64() };
+    let now = tick_ms();
     let key = ZOOM_HOLD_KEY.load(Ordering::Relaxed) as u16;
     format!("Zoom key={} down={} requested={} held={} current={current:.6} target={:.3} from={:.3} smoothing_ms={:.0}\nworker_age_ms={} getFov_calls={} getFov_age_ms={} original_fov={:.4} returned_fov={:.4} applied_zoom={:.6}\ngetGamma_calls={} original_gamma={:.4}",
         crate::input::key_name(key), crate::input::key_down(key), ZOOMING.load(Ordering::Acquire), state.held,
@@ -541,6 +561,12 @@ fn scaled_sensitivity(original: f32, mode: u32, zooming: bool, scale: f32) -> f3
     }
 }
 
+/// # Safety
+///
+/// A MinHook detour over the sensitivity option getter found by its ID-filtered signature
+/// (invariant 4): only the game calls it, with that function's ABI, and `SENSITIVITY.original`
+/// holds the trampoline stored before the hook was enabled. `options` is passed through unchanged
+/// and never dereferenced here.
 unsafe extern "system" fn sensitivity_detour(options: *mut c_void, mode: u32) -> f32 {
     let _in_flight = InFlight::enter(&SENSITIVITY.in_flight);
     let original: SensitivityFn = std::mem::transmute(SENSITIVITY.original.load(Ordering::Acquire));
@@ -571,6 +597,12 @@ static GAMMA_VALUE: AtomicU32 = AtomicU32::new(0x4120_0000); // 10.0
 static GAMMA_CALLS: AtomicU64 = AtomicU64::new(0);
 static GAMMA_LAST: AtomicU32 = AtomicU32::new(0);
 
+/// # Safety
+///
+/// A MinHook detour over the gamma option getter found by its ID-filtered signature (invariant 4):
+/// only the game calls it, with that function's ABI, and `GAMMA.original` holds the trampoline
+/// stored before the hook was enabled. `options` is passed through unchanged and never dereferenced
+/// here.
 unsafe extern "system" fn gamma_detour(options: *mut c_void) -> f32 {
     let _in_flight = InFlight::enter(&GAMMA.in_flight);
     let original: GammaFn = std::mem::transmute(GAMMA.original.load(Ordering::Acquire));

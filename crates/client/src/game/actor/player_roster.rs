@@ -6,6 +6,7 @@ use crate::game::{
     memory::ReadBatch,
     patch, read,
 };
+use crate::platform::time::tick_ms;
 use crate::signatures::{LEVEL_DATA_SIGNATURE, PLAYER_ROSTER_WALK_SIGNATURE};
 use crate::{gui, input, modules::chat_log};
 use std::collections::{hash_map::Entry, HashMap};
@@ -13,7 +14,6 @@ use std::sync::{
     atomic::{AtomicU16, Ordering},
     Arc, Mutex, OnceLock,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 const LEVEL_FIELD: usize = 0x200;
 const LEVEL_DATA_SLOT: usize = 0x568;
@@ -83,13 +83,19 @@ pub(crate) fn snapshot() -> Option<Arc<Roster>> {
     let state = STATE.try_lock().ok()?;
     let sample = state.as_ref()?;
     if HOLD_KEY.load(Ordering::Acquire) == 0
-        || unsafe { GetTickCount64() }.saturating_sub(sample.at) > INTERVAL_MS * 3
+        || tick_ms().saturating_sub(sample.at) > INTERVAL_MS * 3
     {
         return None;
     }
     sample.roster.clone()
 }
 
+/// # Safety
+///
+/// Game thread, inside the HUD callback, with `player` the live local player the game's getter just
+/// returned (invariant 3): its level pointer at +0x200 is read without a check, which every local
+/// player object covers. Everything reached from the level (vtable, roster map, nodes, names,
+/// components) is validated before being read.
 pub(in crate::game) unsafe fn sample(player: usize, position: [f32; 3], now: u64) {
     let key = HOLD_KEY.load(Ordering::Acquire);
     if key == 0
@@ -143,6 +149,12 @@ pub(in crate::game) unsafe fn sample(player: usize, position: [f32; 3], now: u64
 
 /// The number of players in the level roster (the local player included),
 /// without reading their names; works without the hold key.
+///
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3). `player` need not be
+/// valid: the level field is read only after `readable(player, 0x208)`, and the roster map is
+/// validated before its count is read.
 pub(in crate::game) unsafe fn count(player: usize) -> Option<usize> {
     let Some(Ok(&level_data)) = LEVEL_DATA.get().map(Result::as_ref) else {
         return None;
@@ -159,6 +171,12 @@ pub(in crate::game) unsafe fn count(player: usize) -> Option<usize> {
     (count <= MAX_ENTRIES).then_some(count)
 }
 
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `level` need not be valid: its fields are read
+/// after a readability check, its vtable must lie in the main image (mapped for its whole size)
+/// with this build's level-data slot (invariant 2), and the roster getter must match the analyzed
+/// instruction bytes before the roster field is used.
 unsafe fn level_roster(memory: &mut ReadBatch, level: usize, level_data: usize) -> Option<usize> {
     if !memory.readable(level, ROSTER_FIELD + 8) {
         return None;
@@ -181,6 +199,11 @@ unsafe fn level_roster(memory: &mut ReadBatch, level: usize, level_data: usize) 
     Some(read(level + ROSTER_FIELD))
 }
 
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `map` need not be valid: the map header, the list
+/// head and each node (up to its name string, 0x58 bytes) are checked readable before being read,
+/// each node's back link must match, and names are copied by `with_string`.
 unsafe fn read_entries(memory: &mut ReadBatch, map: usize) -> Option<Vec<(u64, Player)>> {
     if !memory.readable(map, 24) {
         return None;
@@ -235,6 +258,11 @@ unsafe fn read_entries(memory: &mut ReadBatch, map: usize) -> Option<Vec<(u64, P
     Some(players)
 }
 
+/// # Safety
+///
+/// Game thread, inside the HUD callback, with `player` the live local player (invariant 3): its
+/// registry (+0x10) and entity id (+0x18) are read without a check. The pools, the id/box/attribute
+/// components and every entity slot are validated by `component_pools` and `PoolView`.
 unsafe fn add_actor_details(
     memory: &mut ReadBatch,
     player: usize,
@@ -351,6 +379,8 @@ mod tests {
             node[10] = 15;
         }
         let map = [0usize, h, 2];
+        // SAFETY: `map`, `head`, `first` and `second` are live locals forming a two-node list;
+        // `read_entries` validates every node and string read.
         let get = || unsafe { read_entries(&mut ReadBatch::new(), map.as_ptr() as usize) };
         let mut rows = get().unwrap();
         assert_eq!((rows[0].0, rows[0].1.name.as_str()), (42, "Alpha"));
@@ -359,8 +389,10 @@ mod tests {
         assert!(player_indices(&rows, 123).is_none());
         rows[1].0 = 42;
         assert!(player_indices(&rows, 42).is_none());
+        // SAFETY: Writes word 1 of the live 11-word local `second`.
         unsafe { second.as_mut_ptr().add(1).write(h) };
         assert!(get().is_none());
+        // SAFETY: Writes words 0 and 1 of the live 11-word local `second`.
         unsafe {
             second.as_mut_ptr().add(1).write(a);
             second.as_mut_ptr().write(a);

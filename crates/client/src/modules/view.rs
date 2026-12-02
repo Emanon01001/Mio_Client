@@ -83,15 +83,17 @@ const TOP_LOOP: [usize; 4] = [2, 3, 7, 6];
 /// box of [`BoxLines::Loops`] takes six calls (two closed loops and four
 /// edges) instead of twelve, the same pixels apart from the loops' joined
 /// corners.
-pub struct BoxPainter {
+pub struct BoxPainter<'ui> {
     list: *mut hudhook::imgui::sys::ImDrawList,
+    frame: std::marker::PhantomData<&'ui hudhook::imgui::Ui>,
 }
-impl BoxPainter {
+impl<'ui> BoxPainter<'ui> {
     /// The background draw list of the frame being built. Use only within
     /// the current ImGui frame (the `Ui` is the proof of one).
-    pub fn new(_ui: &hudhook::imgui::Ui) -> Self {
+    pub fn new(_ui: &'ui hudhook::imgui::Ui) -> Self {
         Self {
             list: unsafe { hudhook::imgui::sys::igGetBackgroundDrawList() },
+            frame: std::marker::PhantomData,
         }
     }
     /// Draws `lines` and returns whether anything was drawn.

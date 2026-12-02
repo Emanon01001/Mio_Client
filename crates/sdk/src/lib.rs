@@ -81,15 +81,16 @@ pub struct ChatBatch {
 
 /// Cloneable handle usable from module, render, or worker threads.
 #[derive(Clone)]
-pub struct Game(Arc<Mutex<Shared>>);
+pub struct Game(Arc<Inner>);
 impl Game {
     pub fn player(&self) -> Result<Player> {
-        let shared = lock(&self.0);
+        let now = (self.0.clock)();
+        let shared = lock(&self.0.state);
         if !shared.attached {
             return Err(Error::Detached);
         }
         let (player, at) = shared.player.ok_or(Error::NoWorld)?;
-        if (shared.clock)().saturating_sub(at) > SNAPSHOT_AGE_MS {
+        if now.saturating_sub(at) > SNAPSHOT_AGE_MS {
             return Err(Error::StaleState);
         }
         Ok(player)
@@ -107,29 +108,26 @@ impl Game {
         self.enqueue(bridge::Command::SetVelocity(velocity))
     }
     fn enqueue(&self, command: bridge::Command) -> Result<Receipt> {
-        let mut shared = lock(&self.0);
-        shared.ready()?;
-        if let Some(error) = &shared.command_error {
-            return Err(Error::Unavailable(error.clone()));
-        }
+        let now = (self.0.clock)();
+        let mut shared = lock(&self.0.state);
+        shared.ready(now)?;
         if shared.commands.len() >= MAX_COMMANDS {
             return Err(Error::QueueFull);
         }
         let receipt = Receipt(Arc::new(Mutex::new(Completion::Pending)));
         let world = shared.world.ok_or(Error::NoWorld)?;
-        let queued = (shared.clock)();
         shared.commands.push_back(bridge::Pending {
             command,
             receipt: receipt.clone(),
             world,
-            queued,
+            queued: now,
         });
         Ok(receipt)
     }
     /// Captured sent/received chat bodies, starting at attachment time.
     /// Each reader owns a cursor, so readers do not consume each other's messages.
     pub fn chat_since(&self, cursor: u64) -> Result<ChatBatch> {
-        let shared = lock(&self.0);
+        let shared = lock(&self.0.state);
         if !shared.attached {
             return Err(Error::Detached);
         }
@@ -163,6 +161,12 @@ impl Game {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
+struct Inner {
+    // Host code can reenter the SDK. Sample the clock outside the state lock.
+    clock: fn() -> u64,
+    state: Mutex<Shared>,
+}
+
 struct Shared {
     attached: bool,
     active: bool,
@@ -175,10 +179,9 @@ struct Shared {
     command_error: Option<String>,
     observations: Option<Arc<dyn bridge::ObservationBackend>>,
     world_epoch: u64,
-    clock: fn() -> u64,
 }
 impl Shared {
-    fn readable(&self) -> Result<()> {
+    fn readable(&self, now: u64) -> Result<()> {
         if !self.attached {
             return Err(Error::Detached);
         }
@@ -187,16 +190,19 @@ impl Shared {
         }
         if self
             .player
-            .is_none_or(|(_, at)| (self.clock)().saturating_sub(at) > SNAPSHOT_AGE_MS)
+            .is_none_or(|(_, at)| now.saturating_sub(at) > SNAPSHOT_AGE_MS)
         {
             return Err(Error::StaleState);
         }
         Ok(())
     }
-    fn ready(&self) -> Result<()> {
-        self.readable()?;
+    fn ready(&self, now: u64) -> Result<()> {
+        self.readable(now)?;
         if !self.active {
             return Err(Error::Paused);
+        }
+        if let Some(error) = &self.command_error {
+            return Err(Error::Unavailable(error.clone()));
         }
         Ok(())
     }

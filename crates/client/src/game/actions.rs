@@ -12,10 +12,10 @@ use std::sync::{Mutex, OnceLock};
 use crate::game::control::{mouse_feed_hook, BLOCKED_MOTION, MOUSE_FEED};
 use crate::game::entities::{actor_flags, actor_jump_state, actor_on_ground};
 use crate::game::{actions_build, inventory, patch, read, readable};
+use crate::platform::time::tick_ms;
 use crate::{gui, input};
 use hudhook::mh::{MH_CreateHook, MH_EnableHook, MH_Initialize, MH_STATUS};
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::Sleep;
 
 type MoveFn = unsafe extern "system" fn(usize) -> usize;
@@ -65,6 +65,12 @@ fn with_use_scope<T>(instance: usize, f: impl FnOnce() -> T) -> T {
     let _restore = Restore(INVENTORY_USE.replace(instance));
     f()
 }
+/// # Safety
+///
+/// A MinHook detour over the game's use-permission check found by `USE_ALLOWED_SIGNATURE` on an
+/// analyzed build (invariant 4): only the game calls it, with that function's ABI, and
+/// `USE_ALLOWED` holds the trampoline stored before any hook was enabled. `instance` is passed
+/// through and otherwise only compared, never dereferenced.
 unsafe extern "system" fn use_allowed_hook(instance: usize) -> u8 {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     let original: MoveAllowedFn = std::mem::transmute(USE_ALLOWED.load(Ordering::Acquire));
@@ -89,8 +95,15 @@ fn use_permission(result: u8, instance: usize) -> u8 {
 }
 /// Only AutoFish may borrow the native use permission while in its own inventory.
 /// Button-up still runs without an exception on pause/off to release owned input.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+/// callback (invariant 3): its vtable's use-permission slot (+0x4D8 on the analyzed builds this
+/// module requires, invariant 2) is read without a check and only compared. The use button is then
+/// pressed or released through `items::use_button` with that `instance` (invariant 5).
 pub(in crate::game) unsafe fn fishing_use(instance: usize, down: bool) {
-    let own_inventory = inventory::own_inventory_for(instance, GetTickCount64())
+    let own_inventory = inventory::own_inventory_for(instance, tick_ms())
         && !gui::DORMANT.load(Ordering::Acquire)
         && !gui::MENU_OPEN.load(Ordering::Acquire)
         && !crate::api::blocked()
@@ -123,6 +136,14 @@ static GATE: AtomicU32 = AtomicU32::new(0);
 /// Movement buttons released because the overlay began taking the input.
 static CAPTURE_RELEASES: AtomicU64 = AtomicU64::new(0);
 
+/// # Safety
+///
+/// A MinHook detour over the attack-down `std::function` invoker (invariant 4): only the game calls
+/// it, with that ABI (the closure and argument registers are unused, `instance` is the
+/// ClientInstance), and `DOWN` holds the trampoline stored before any hook was enabled. When a
+/// helper needs the player, the ClientInstance's local-player slot (+0xF0 on the analyzed builds,
+/// invariant 2) is called with it as the game does; the original is always forwarded unless the
+/// overlay owns the input.
 unsafe extern "system" fn down_hook(closure: *const c_void, argument: *const u8, instance: usize) {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     if gui::captures_input() || inventory::screen_open() || crate::game::freecam::blocking() {
@@ -136,7 +157,7 @@ unsafe extern "system" fn down_hook(closure: *const c_void, argument: *const u8,
     HELD.store(true, Ordering::Release);
     PRESSES.fetch_add(1, Ordering::Relaxed);
     CLICK_EPOCH.fetch_add(1, Ordering::Release);
-    let now = GetTickCount64();
+    let now = tick_ms();
     if (crate::game::item_assist::tool_requested(now)
         || crate::game::durability_guard::requested(now))
         && input_gate(instance) == 0
@@ -158,6 +179,11 @@ unsafe extern "system" fn down_hook(closure: *const c_void, argument: *const u8,
     IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
 }
 
+/// # Safety
+///
+/// A MinHook detour over the attack-up `std::function` invoker (invariant 4): only the game calls
+/// it, with that ABI, and `UP` holds the trampoline stored before any hook was enabled. It always
+/// forwards unchanged.
 unsafe extern "system" fn up_hook(closure: *const c_void, argument: *const u8, instance: usize) {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     HELD.store(false, Ordering::Release);
@@ -167,6 +193,12 @@ unsafe extern "system" fn up_hook(closure: *const c_void, argument: *const u8, i
     IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
 }
 
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+/// callback (invariant 3), after the hooks are installed so `UP` holds the attack-up trampoline.
+/// The invoker is stateless (its closure and argument registers are unused), so passing null for
+/// them matches how the game's own release path behaves (invariant 5).
 unsafe fn release_attack(instance: usize, active: bool, sdk_release: Option<usize>) {
     // WndProc may swallow the physical button-up while the overlay is open.
     // Release an accepted hold once on the game thread, including block mining.
@@ -179,6 +211,12 @@ unsafe fn release_attack(instance: usize, active: bool, sdk_release: Option<usiz
     }
 }
 
+/// # Safety
+///
+/// A MinHook detour over the ClientInstance input-tick method (invariant 4): only the game calls
+/// it, with that ABI, passing the secondary interface at ClientInstance+0x88 (so `interface - 0x88`
+/// is the ClientInstance on the analyzed builds, invariant 2). `INPUT_TICK` holds the trampoline
+/// stored before any hook was enabled, and it always forwards after sampling.
 unsafe extern "system" fn tick_hook(interface: usize) {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     // This native vtable method receives the secondary interface at CI+0x88.
@@ -196,6 +234,12 @@ fn movement_permission(original: u8, inventory_context: bool, movement_caller: b
         original
     }
 }
+/// # Safety
+///
+/// A MinHook detour over the movement-permission check (invariant 4): only the game calls it, with
+/// that ABI, and `MOVE_ALLOWED` holds the trampoline stored before any hook was enabled. `receiver`
+/// is checked readable for 16 bytes before its +8 field is read, and the stack capture writes into
+/// the owned 4-entry array (invariant 6).
 unsafe extern "system" fn move_allowed_hook(receiver: usize) -> u8 {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     let original: MoveAllowedFn = std::mem::transmute(MOVE_ALLOWED.load(Ordering::Acquire));
@@ -206,7 +250,7 @@ unsafe extern "system" fn move_allowed_hook(receiver: usize) -> u8 {
     } else if result == 0
         && inventory::active()
         && readable(receiver, 16)
-        && inventory::native_move_allowed(read(receiver + 8), GetTickCount64())
+        && inventory::native_move_allowed(read(receiver + 8), tick_ms())
     {
         MOVE_ALLOWED_HITS.fetch_add(1, Ordering::Relaxed);
         let mut trace = [std::ptr::null_mut(); 4];
@@ -315,6 +359,11 @@ impl MovementButton {
         };
         helper || inventory::requested(self.capture().bit)
     }
+    /// # Safety
+    ///
+    /// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+    /// callback (invariant 3); see `safe_walk::sneak` and [`automatic_jump`], the only paths here
+    /// that touch it.
     unsafe fn automatic(self, instance: usize, flags: u32, now: u64) -> bool {
         let helper = inventory::helpers_allowed()
             && match self {
@@ -375,6 +424,12 @@ fn jump_demand(
 fn request_active(enabled: &AtomicBool, until: &AtomicU64, now: u64) -> bool {
     enabled.load(Ordering::Acquire) && now <= until.load(Ordering::Acquire)
 }
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+/// callback (invariant 3): its local-player slot (+0xF0 on the analyzed builds, invariant 2) is
+/// read without a check and called with it as `this`. The returned player is validated by
+/// `actor_jump_state` / `actor_on_ground`.
 unsafe fn automatic_jump(instance: usize, flags: u32, now: u64) -> bool {
     let demand = jump_demand(
         flags,
@@ -436,6 +491,12 @@ fn button_change(auto: bool, manual: bool, owned: bool, pressed: bool) -> Button
     }
 }
 
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+/// callback (invariant 3): its input-blocked slot (+0x518 on the analyzed builds, invariant 2) is
+/// read without a check and called with it as `this`, after the cheaper overlay, focus, freecam and
+/// screen gates.
 unsafe fn input_gate(instance: usize) -> u32 {
     if gui::DORMANT.load(Ordering::Relaxed) || crate::api::blocked() {
         return 1;
@@ -473,6 +534,13 @@ fn fishing_active(base: u32, own_inventory: bool) -> bool {
     base == 0 || (base == 4 && own_inventory)
 }
 
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+/// callback (invariant 3). The verified MoveInputComponent lookup returns the component, which is
+/// checked readable through +0x64 before its flags are read; button presses go through the
+/// trampolines of the verified tracker functions with this module's static `ButtonCapture`
+/// closures, exactly as the game's own key events call them (invariants 2 and 5).
 unsafe fn reconcile_button(
     native: &Native,
     instance: usize,
@@ -532,7 +600,7 @@ unsafe fn reconcile_button(
         inventory::handoff(button.capture().bit),
     );
     FLAGS.store(flags, Ordering::Relaxed);
-    let now = GetTickCount64();
+    let now = tick_ms();
     let base_gate = input_gate(instance);
     let gate = movement_gate(base_gate, inventory::active());
     if gate != 0 {
@@ -578,6 +646,10 @@ unsafe fn reconcile_button(
     }
 }
 
+/// # Safety
+///
+/// As for [`reconcile_button`]: game thread, inside the native input update, with `instance` the
+/// live ClientInstance of that callback.
 unsafe fn reconcile_movement(
     native: &Native,
     instance: usize,
@@ -596,6 +668,14 @@ unsafe fn reconcile_movement(
 /// player makes meanwhile from the game, and unlike game screens the overlay
 /// gets no native input reset, so a held W or Shift would otherwise stay down
 /// after the menu closes. Returns how many buttons were released.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update, with `instance` the live ClientInstance of that
+/// callback (invariant 3). The component from the verified movement lookup is checked readable
+/// through +0x64 before its flags are read, and each held button is released through the verified
+/// button-up tracker with this module's static `ButtonCapture`, as a key release would (invariant
+/// 5).
 unsafe fn release_held_movement(native: &Native, instance: usize, state: &mut State) -> u32 {
     let component = (native.movement)(instance);
     if !readable(component, 0x64) {
@@ -626,6 +706,11 @@ unsafe fn release_held_movement(native: &Native, instance: usize, state: &mut St
     released
 }
 
+/// # Safety
+///
+/// Game thread, inside a tracker callback (invariant 3): `closure` must be the button closure the
+/// game passed to that tracker (or one of this module's `ButtonCapture`s), whose button bit at +8
+/// is read without a check; `instance` is the live ClientInstance of the callback.
 unsafe fn tracker_event(closure: *const c_void, instance: usize, down: bool) {
     let Some(Ok(native)) = NATIVE.get() else {
         return;
@@ -636,6 +721,11 @@ unsafe fn tracker_event(closure: *const c_void, instance: usize, down: bool) {
     let bit = read::<i32>(closure as usize + 8);
     reconcile_movement(native, instance, &mut state, Some((bit, down)));
 }
+/// # Safety
+///
+/// A MinHook detour over the button-down tracker (invariant 4): only the game calls it, with that
+/// ABI, and `TRACK_DOWN` holds the trampoline stored before any hook was enabled. It forwards
+/// unchanged except while freecam blocks movement; `closure` and `instance` come from the game.
 unsafe extern "system" fn track_down_hook(
     closure: *const c_void,
     argument: *const u8,
@@ -649,6 +739,11 @@ unsafe extern "system" fn track_down_hook(
     tracker_event(closure, instance, true);
     IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
 }
+/// # Safety
+///
+/// A MinHook detour over the button-up tracker (invariant 4): only the game calls it, with that
+/// ABI, and `TRACK_UP` holds the trampoline stored before any hook was enabled. It always forwards
+/// unchanged; `closure` and `instance` come from the game.
 unsafe extern "system" fn track_up_hook(
     closure: *const c_void,
     argument: *const u8,
@@ -660,6 +755,11 @@ unsafe extern "system" fn track_up_hook(
     tracker_event(closure, instance, false);
     IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
 }
+/// # Safety
+///
+/// A MinHook detour over the sprint-toggle handler (invariant 4): only the game calls it, with that
+/// ABI, and `SPRINT_TOGGLE` holds the trampoline stored before any hook was enabled. It forwards
+/// unchanged except while freecam blocks movement; `instance` comes from the game.
 unsafe extern "system" fn sprint_toggle_hook(closure: *const c_void, instance: usize) {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     let original: ToggleFn = std::mem::transmute(SPRINT_TOGGLE.load(Ordering::Acquire));
@@ -697,6 +797,10 @@ fn install_hooks(
     render_camera: Option<usize>,
 ) -> Result<(), String> {
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: Every target was found by signature on an analyzed build (invariant 2) and is paired
+    // with its own detour declared with that function's exact ABI. All hooks are created, and each
+    // trampoline stored, before the first `MH_EnableHook`, so no detour runs without its original
+    // (invariant 4); `TARGETS` is held throughout.
     unsafe {
         match MH_Initialize() {
             MH_STATUS::MH_OK | MH_STATUS::MH_ERROR_ALREADY_INITIALIZED => {}
@@ -830,6 +934,11 @@ pub fn available() -> Result<(), String> {
             if !actions_build() {
                 return Err(format!("native actions require {}", crate::game::SUPPORTED));
             }
+            // SAFETY: Runs once, on an analyzed build with native actions (checked above). Each
+            // address is a signature match in mapped image code; `MOVE_SIGNATURE` is the
+            // MoveInputComponent lookup with the `MoveFn` ABI, and the sprint-toggle entry 0x107
+            // bytes before its match is checked byte for byte (inside the image) before anything is
+            // hooked.
             unsafe {
                 let movement = std::mem::transmute::<usize, MoveFn>(patch::find(MOVE_SIGNATURE)?);
                 let down = patch::find(ATTACK_DOWN_SIGNATURE)?;
@@ -1005,6 +1114,13 @@ impl ClickClock {
     }
 }
 
+/// # Safety
+///
+/// Only from [`tick_hook`], on the game thread inside the native input update, with `instance` the
+/// live ClientInstance (invariant 3). Its local-player slot (+0xF0 on the analyzed builds) is
+/// called with it as `this`; the player is then used only through validating readers (`actor_flags`
+/// gets the live local player it requires), and every native action runs through the verified
+/// functions and trampolines (invariants 2 and 5).
 pub(in crate::game) unsafe fn sample(instance: usize) {
     let Some(Ok(native)) = NATIVE.get() else {
         return;
@@ -1012,7 +1128,7 @@ pub(in crate::game) unsafe fn sample(instance: usize) {
     let Ok(mut state) = STATE.try_lock() else {
         return;
     };
-    let now = GetTickCount64();
+    let now = tick_ms();
     SAMPLES.fetch_add(1, Ordering::Relaxed);
     LAST_SAMPLE.store(now, Ordering::Release);
     let vtable: usize = read(instance);
@@ -1170,13 +1286,14 @@ pub fn shutdown() -> bool {
             return targets.iter().all(|&target| crate::hooks::disable(target))
                 && crate::hooks::drain(&IN_FLIGHT, 2);
         }
+        // SAFETY: Sleep takes a plain millisecond count and has no other preconditions.
         unsafe { Sleep(2) };
     }
     false
 }
 
 pub fn diagnostic() -> String {
-    let age = unsafe { GetTickCount64() }.saturating_sub(LAST_SAMPLE.load(Ordering::Acquire));
+    let age = tick_ms().saturating_sub(LAST_SAMPLE.load(Ordering::Acquire));
     format!("input ticks={} age={}ms gate={} flags=0x{:X} held={} presses={} blocked_presses={} blocked_motion={} attacks={} sprint_inputs={} jump_inputs={} walk_inputs={} sneak_inputs={} inventory_inputs={} grounded={} underwater={} local_flags=0x{:X} sprinting={}",
         SAMPLES.load(Ordering::Relaxed), age, GATE.load(Ordering::Acquire), FLAGS.load(Ordering::Relaxed),
         HELD.load(Ordering::Acquire), PRESSES.load(Ordering::Relaxed), BLOCKED_PRESSES.load(Ordering::Relaxed), BLOCKED_MOTION.load(Ordering::Relaxed), ATTACKS.load(Ordering::Relaxed),
@@ -1197,7 +1314,7 @@ pub fn inventory_diagnostic() -> String {
 /// Why the input helpers are not acting: no recent native input tick, or the
 /// input gate (stopping, menu, focus, native screen). None while active.
 fn paused_reason() -> Option<&'static str> {
-    if unsafe { GetTickCount64() }.saturating_sub(LAST_SAMPLE.load(Ordering::Acquire)) > 1000 {
+    if tick_ms().saturating_sub(LAST_SAMPLE.load(Ordering::Acquire)) > 1000 {
         return Some("waiting for native input tick");
     }
     match GATE.load(Ordering::Acquire) {

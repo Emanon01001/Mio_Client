@@ -15,6 +15,10 @@ pub(crate) struct Model {
     pub identifier: String,
 }
 
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `address` need not be valid: each byte is checked
+/// readable before it is read, for at most 1024 bytes.
 unsafe fn c_string(m: &mut ReadBatch, address: usize) -> Option<String> {
     let mut bytes = Vec::new();
     for i in 0..1024 {
@@ -35,6 +39,11 @@ struct Reader {
     active: HashSet<usize>,
 }
 impl Reader {
+    /// # Safety
+    ///
+    /// Game thread, inside the callback that supplied the skin (invariant 3). `at` need not be
+    /// valid: its 16-byte node is checked readable before [`Reader::inner`] reads it, and recursion
+    /// is bounded by depth, a node budget and a cycle set.
     unsafe fn value(&mut self, m: &mut ReadBatch, at: usize, depth: usize) -> Option<Value> {
         if depth > 32 || self.remaining == 0 || !m.readable(at, 16) || !self.active.insert(at) {
             return None;
@@ -44,6 +53,12 @@ impl Reader {
         self.active.remove(&at);
         result
     }
+    /// # Safety
+    ///
+    /// Only from [`Reader::value`], after `at` was checked readable for 16 bytes. Every pointer
+    /// reached from the node (string, array storage, map head and nodes up to 56 bytes, whose value
+    /// at +40 is again checked by `value`) is checked readable before it is read. Game thread,
+    /// current callback (invariant 3).
     unsafe fn inner(&mut self, m: &mut ReadBatch, at: usize, depth: usize) -> Option<Value> {
         let data: usize = read(at);
         match read::<u8>(at + 8) {
@@ -122,6 +137,12 @@ impl Reader {
     }
 }
 
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `skin` (invariant 3), with the model layout
+/// verified for this build (`layout::model`, invariant 2). `skin` need not be valid: the geometry
+/// field is checked readable, the JSON tree is validated by `Reader`, the animation vector by
+/// `span` and each face image by `read_texture`.
 pub(super) unsafe fn capture(
     m: &mut ReadBatch,
     skin: usize,
@@ -177,6 +198,8 @@ mod tests {
             remaining: 8,
             active: HashSet::new(),
         };
+        // SAFETY: `scalar`, `text`, `ptr`, `string`, `array` and the other inputs are live locals
+        // laid out as native JSON values; `Reader` validates every read.
         unsafe {
             assert_eq!(
                 reader.value(&mut m, scalar.as_ptr() as usize, 0),
@@ -221,6 +244,9 @@ mod tests {
         node[6] = 1;
         let mut map = [sentinel, 1usize];
         let value = [map.as_ptr() as usize, 7];
+        // SAFETY: `head`, `node`, `key`, `map` and `value` are live locals forming a one-entry
+        // native JSON map; `Reader` validates every read, including after the edits to `map` and
+        // `node`.
         let parse = || unsafe {
             Reader {
                 remaining: 32,

@@ -68,6 +68,12 @@ pub(in crate::game) fn layout() -> Result<Layout, String> {
 }
 
 /// Reads a little-endian value out of matched code.
+///
+/// # Safety
+///
+/// `addr` must be inside the main image's mapped code with `size_of::<T>()` bytes after it: a few
+/// bytes past a `patch::find` match, as the operand displacements below are. The image is mapped
+/// for the process lifetime and its code is read-only, so the read cannot fault.
 unsafe fn code<T: Copy + Into<u64>>(addr: usize) -> usize {
     let value: u64 = (addr as *const T).read_unaligned().into();
     value as usize
@@ -76,6 +82,10 @@ unsafe fn code<T: Copy + Into<u64>>(addr: usize) -> usize {
 fn resolve(overrides: &config::Offsets) -> Result<Layout, String> {
     let accessor = patch::find(ACCESSOR_SIGNATURE).map_err(|e| format!("accessor: {e}"))?;
     let actor = patch::find(ACTOR_SIGNATURE).map_err(|e| format!("actor offsets: {e}"))?;
+    // SAFETY: `accessor` and `actor` are `patch::find` matches inside the main image's mapped code
+    // section, and each operand read here is at most 43 bytes past its match (the same
+    // displacements the signature checker cross-checks), so every read stays within mapped image
+    // memory.
     let layout = unsafe {
         Layout {
             accessor,
@@ -137,6 +147,9 @@ pub fn available() -> Result<(), String> {
 /// The main image's address range.
 pub(in crate::game) fn image() -> (usize, usize) {
     static IMAGE: OnceLock<(usize, usize)> = OnceLock::new();
+    // SAFETY: GetModuleHandleW(null) returns the main image, which stays loaded for the process
+    // lifetime. Its first header page (DOS + PE headers) is always mapped, and `e_lfanew` is
+    // checked to be < 0xF00 before the optional-header field at +80 is read from that same page.
     *IMAGE.get_or_init(|| unsafe {
         let base = GetModuleHandleW(std::ptr::null()) as usize;
         if base == 0 {
@@ -175,6 +188,9 @@ fn build() -> Option<&'static Build> {
         if base == 0 {
             return None;
         }
+        // SAFETY: `base` is the loaded main image (see `image`); its first header page is always
+        // mapped, and `pe < 0xF00` is checked before the PE header fields at +8, +80 and +88 are
+        // read from that page.
         unsafe {
             let pe = read::<u32>(base + 0x3C) as usize;
             if pe >= 0xF00 {
@@ -205,7 +221,9 @@ impl Running {
         if base == 0 || !crate::game::memory::readable(base, 0x1000) {
             return None;
         }
-        // The header page is mapped for the module's lifetime.
+        // SAFETY: the first 0x1000 bytes of the loaded main image (its header page) were just
+        // checked readable, and the image stays mapped for the process lifetime, so the slice
+        // never dangles; nothing writes to the headers.
         let header = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
         Some(Self {
             base,
@@ -228,8 +246,9 @@ impl Code for Running {
         if at.checked_add(len)? > end || !crate::game::memory::readable_span(at, len) {
             return None;
         }
-        // Mapped image memory, checked readable just now; the image stays
-        // loaded while the client runs.
+        // SAFETY: `at..at + len` lies inside the main image (checked against `end`) and was
+        // just confirmed readable by `readable_span`; the image stays loaded while the client
+        // runs, and the returned bytes are only read.
         Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) })
     }
     fn section(&self, name: &str) -> Option<(usize, usize)> {
@@ -336,8 +355,12 @@ pub(crate) fn diagnostic() -> String {
     if base == 0 {
         return "PE unavailable".into();
     }
+    // SAFETY: `base` is the loaded main image (non-zero, checked above); the DOS header's
+    // `e_lfanew` at +0x3C is in its always-mapped first page.
     let pe = unsafe { read::<u32>(base + 0x3c) } as usize;
     let identity = if pe < 0xf00 {
+        // SAFETY: `pe < 0xf00` was just checked, so the PE header fields at +8 and +88 lie in the
+        // image's always-mapped first header page.
         unsafe {
             format!(
                 "timestamp={:#x} size={:#x} checksum={:#x}",

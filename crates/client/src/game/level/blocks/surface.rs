@@ -14,11 +14,11 @@
 
 use super::{binding, block_name, GetBlock, World, GET_BLOCK};
 use crate::game::terrain_session as sessions;
+use crate::platform::time::tick_ms;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 /// The farthest a map reaches from the player, in blocks.
 pub const MAX_RADIUS: i32 = 64;
@@ -1009,11 +1009,17 @@ pub(crate) fn color(name: &str) -> Option<[u8; 3]> {
 }
 
 /// Only called inside the HUD hook, while the local player/dimension are live.
+///
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while the local player and its dimension are live
+/// (invariant 3). `binding` validates the block source before the verified getter is called with it
+/// for each column (invariants 2 and 5), and block names are read through `block_name`.
 pub(in crate::game) unsafe fn sample(player: usize, center: [i32; 3]) {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let now = GetTickCount64();
+    let now = tick_ms();
     if now.saturating_sub(LAST.load(Ordering::Relaxed)) < INTERVAL_MS {
         return;
     }

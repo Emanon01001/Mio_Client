@@ -53,7 +53,7 @@ impl Game {
     /// NoWorld until a valid player sample exists. Does not enable any HUD.
     pub fn observe(&self, topic: Topic) -> Result<Observation> {
         let backend = {
-            let shared = lock(&self.0);
+            let shared = lock(&self.0.state);
             if !shared.attached {
                 return Err(Error::Detached);
             }
@@ -64,7 +64,7 @@ impl Game {
         };
         // Never call a native backend while holding the SDK state lock.
         let source = backend.subscribe(topic)?;
-        if !lock(&self.0).attached {
+        if !lock(&self.0.state).attached {
             return Err(Error::Detached);
         }
         Ok(Observation {
@@ -82,21 +82,22 @@ impl Observation {
     /// another thread is reading or changing worlds. Paused commands do not
     /// prevent read-only access to still-fresh data.
     pub fn read(&self) -> Result<Reading> {
+        let now = (self.game.0.clock)();
         let (world, epoch) = {
-            let shared = lock(&self.game.0);
-            shared.readable()?;
+            let shared = lock(&self.game.0.state);
+            shared.readable(now)?;
             (shared.world.ok_or(Error::NoWorld)?, shared.world_epoch)
         };
         let sample = self.source.read(world)?;
-        let shared = lock(&self.game.0);
-        shared.readable()?;
+        let now = (self.game.0.clock)();
+        let shared = lock(&self.game.0.state);
+        shared.readable(now)?;
         if shared.world != Some(world) || shared.world_epoch != epoch {
             return Err(Error::WorldChanged);
         }
         if sample.data.topic() != self.topic {
             return Err(Error::InvalidValue);
         }
-        let now = (shared.clock)();
         let age_ms = now.checked_sub(sample.at_ms).ok_or(Error::StaleState)?;
         if age_ms > SNAPSHOT_AGE_MS {
             return Err(Error::StaleState);

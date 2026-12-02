@@ -1,5 +1,6 @@
 //! Native pre-attack selection: no retained slot ownership or synthetic input.
 use crate::game::{items, read, readable};
+use crate::platform::time::tick_ms;
 use std::{
     cell::Cell,
     sync::{
@@ -7,7 +8,6 @@ use std::{
         Mutex,
     },
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 pub(in crate::game) static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static UNTIL: AtomicU64 = AtomicU64::new(0);
 static RESERVE: AtomicU32 = AtomicU32::new(5);
@@ -93,6 +93,12 @@ fn choose(inv: &items::Inventory, selected: usize, reserve: u32, axes: bool) -> 
     }
     choice
 }
+/// # Safety
+///
+/// Game thread, inside the attack callback, with `player` the live local player just matched
+/// against the last HUD sample (invariant 3). It is checked readable through +0x1C before its world
+/// fields are compared, and the hotbar reads and the slot selection go through `items`, which
+/// validate the inventory and call the game only on this thread (invariant 5).
 unsafe fn select(player: usize, now: u64) {
     if now >= UNTIL.load(Ordering::Acquire)
         || !crate::game::item_assist::idle()
@@ -150,6 +156,14 @@ unsafe fn select(player: usize, now: u64) {
     }
 }
 /// Verified shared GameMode attack helper: (mode, target, attack flag, Vec3*).
+///
+/// # Safety
+///
+/// A MinHook detour over the shared GameMode attack helper found by signature on an analyzed build
+/// (invariant 4): only the game calls it, with that function's ABI. `ORIGINAL` holds the
+/// trampoline, stored before the hook is enabled, and every path forwards to it with the original
+/// arguments except the friend-protection path, which returns 0 the way a rejected attack does.
+/// `mode` is checked readable before its player field is read.
 pub(in crate::game) unsafe extern "system" fn attack_hook(
     mode: usize,
     target: usize,
@@ -159,7 +173,7 @@ pub(in crate::game) unsafe extern "system" fn attack_hook(
     crate::game::actions::IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     let original: unsafe extern "system" fn(usize, usize, u8, *const [f32; 3]) -> u8 =
         std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
-    let now = GetTickCount64();
+    let now = tick_ms();
     let automatic = AUTOMATIC.get();
     let interested =
         now < UNTIL.load(Ordering::Acquire) || (automatic && crate::game::friends::active());

@@ -21,12 +21,13 @@ impl Mapped {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::{
             Foundation::CloseHandle,
-            Storage::FileSystem::FILE_SHARE_READ,
+            Storage::FileSystem::{FILE_SHARE_READ, SECURITY_IDENTIFICATION},
             System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY},
         };
         let Ok(file) = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(path)
         else {
             return Ok(None);

@@ -12,5 +12,6 @@ pub(crate) mod localization;
 pub(crate) mod notify;
 #[cfg_attr(not(feature = "entrypoint"), allow(dead_code))]
 pub(crate) mod profiles;
+pub(crate) mod settings_file;
 #[cfg_attr(not(feature = "entrypoint"), allow(dead_code))]
 pub(crate) mod text;

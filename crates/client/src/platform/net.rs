@@ -14,18 +14,22 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::platform::time::tick_ms;
 use hudhook::mh::{MH_CreateHook, MH_EnableHook, MH_Initialize, MH_STATUS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
     IP_ADAPTER_ADDRESSES_LH,
 };
+use windows_sys::Win32::Networking::WinSock::WSABUF;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
+use super::process_memory::{copy_array, copy_bytes};
 use crate::log;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 23;
+type Peer = (u16, [u8; 16], u16);
+const MAX_DATAGRAM: i32 = u16::MAX as i32;
 
 /// Packets to one address are counted in windows of this length (ms).
 const RATE_WINDOW_MS: u64 = 1_000;
@@ -49,7 +53,7 @@ type SendToFn = unsafe extern "system" fn(usize, *const u8, i32, i32, *const u8,
 #[allow(clippy::too_many_arguments)]
 type WsaSendToFn = unsafe extern "system" fn(
     usize,
-    *const c_void,
+    *const WSABUF,
     u32,
     *mut u32,
     u32,
@@ -208,26 +212,25 @@ fn best(table: &[Entry], now: u64, broadcasts: &[[u8; 4]]) -> Option<String> {
         .map(Entry::format)
 }
 
-/// The (family, address, port) of a WinSock `sockaddr`, not normalized.
-///
-/// # Safety
-/// `sockaddr` must point to at least `len` readable bytes (as passed to the
-/// hooked WinSock call).
-unsafe fn address(sockaddr: *const u8, len: i32) -> Option<(u16, [u8; 16], u16)> {
-    if sockaddr.is_null() || len < 4 {
+/// Copies the family, address and port of a WinSock `sockaddr`.
+fn address(sockaddr: usize, len: i32) -> Option<Peer> {
+    if len < 4 {
         return None;
     }
-    let family = u16::from_ne_bytes([*sockaddr, *sockaddr.add(1)]);
-    let read = |start: usize, n: usize| std::slice::from_raw_parts(sockaddr.add(start), n);
+    let mut bytes = [0u8; 24];
+    let copied = &mut bytes[..len.min(24) as usize];
+    copy_bytes(sockaddr, 0, copied)?;
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    let port = be16(&bytes[2..4]);
     let mut addr = [0u8; 16];
     match family {
         AF_INET if len >= 8 => {
-            addr[..4].copy_from_slice(read(4, 4));
-            Some((family, addr, be16(read(2, 2))))
+            addr[..4].copy_from_slice(&bytes[4..8]);
+            Some((family, addr, port))
         }
         AF_INET6 if len >= 24 => {
-            addr.copy_from_slice(read(8, 16));
-            Some((family, addr, be16(read(2, 2))))
+            addr.copy_from_slice(&bytes[8..24]);
+            Some((family, addr, port))
         }
         _ => None,
     }
@@ -235,38 +238,51 @@ unsafe fn address(sockaddr: *const u8, len: i32) -> Option<(u16, [u8; 16], u16)>
 
 /// Records one outbound destination. Called from the game's network thread(s),
 /// so it never blocks: if the table is busy it drops the sample.
-///
-/// # Safety
-/// As for `address`.
-unsafe fn record(sockaddr: *const u8, len: i32) {
-    let Some((family, addr, port)) = address(sockaddr, len) else {
-        return;
-    };
-    let now = GetTickCount64();
+fn record((family, addr, port): Peer) {
+    let now = tick_ms();
     if let Ok(mut table) = TABLE.try_lock() {
         observe(&mut table, family, addr, port, now);
     }
 }
 
-/// Hands one datagram to Ping's passive session observer (read only).
-///
-/// # Safety
-/// As for `address`; `buf` must point to `len` readable bytes.
-unsafe fn observe_session(sockaddr: *const u8, len: i32, buf: *const u8, size: i32, sent: bool) {
+/// Copies a bounded UDP datagram for Ping's passive session observer.
+fn observe_session((family, addr, port): Peer, buf: usize, size: i32, sent: bool) {
     use crate::modules::ping::session;
-    if !session::active() || buf.is_null() || size <= 0 {
+    if !session::active() || buf == 0 || !(1..=MAX_DATAGRAM).contains(&size) {
         return;
     }
-    let Some((family, addr, port)) = address(sockaddr, len) else {
-        return;
+    // STUN attributes and RakNet frames can extend past the header. Read the
+    // full datagram, using stack storage for packets below a typical MTU.
+    let size = size as usize;
+    let mut stack = [0u8; 2048];
+    let mut heap = Vec::new();
+    let bytes = if let Some(bytes) = stack.get_mut(..size) {
+        bytes
+    } else {
+        if heap.try_reserve_exact(size).is_err() {
+            return;
+        }
+        heap.resize(size, 0);
+        &mut heap
     };
+    if copy_bytes(buf, 0, bytes).is_none() {
+        return;
+    }
     let (family, addr) = normalize(family, addr);
-    let bytes = std::slice::from_raw_parts(buf, size as usize);
     if sent {
         session::on_send((family, addr, port), bytes);
     } else {
         session::on_receive((family, addr, port), bytes);
     }
+}
+
+fn first_wsabuf(buffers: usize) -> Option<(usize, i32)> {
+    const LEN: usize = std::mem::offset_of!(WSABUF, len);
+    const BUF: usize = std::mem::offset_of!(WSABUF, buf);
+    let bytes: [u8; size_of::<WSABUF>()] = copy_array(buffers, 0)?;
+    let len = u32::from_ne_bytes(bytes[LEN..LEN + size_of::<u32>()].try_into().ok()?);
+    let addr = usize::from_ne_bytes(bytes[BUF..BUF + size_of::<usize>()].try_into().ok()?);
+    Some((addr, i32::try_from(len).ok()?))
 }
 
 unsafe extern "system" fn sendto_detour(
@@ -278,8 +294,10 @@ unsafe extern "system" fn sendto_detour(
     tolen: i32,
 ) -> i32 {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-    record(to, tolen);
-    observe_session(to, tolen, buf, len, true);
+    if let Some(peer) = address(to as usize, tolen) {
+        record(peer);
+        observe_session(peer, buf as usize, len, true);
+    }
     let original: SendToFn = transmute(SENDTO_ORIG.load(Ordering::Acquire));
     let result = original(s, buf, len, flags, to, tolen);
     IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
@@ -289,7 +307,7 @@ unsafe extern "system" fn sendto_detour(
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn wsa_sendto_detour(
     s: usize,
-    buffers: *const c_void,
+    buffers: *const WSABUF,
     count: u32,
     sent: *mut u32,
     flags: u32,
@@ -299,17 +317,13 @@ unsafe extern "system" fn wsa_sendto_detour(
     routine: *mut c_void,
 ) -> i32 {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-    record(to, tolen);
-    if count >= 1 && !buffers.is_null() {
-        // WSABUF { ULONG len; CHAR* buf; }: the first buffer only.
-        let first = buffers.cast::<(u32, *const u8)>().read_unaligned();
-        observe_session(
-            to,
-            tolen,
-            first.1,
-            first.0.min(i32::MAX as u32) as i32,
-            true,
-        );
+    if let Some(peer) = address(to as usize, tolen) {
+        record(peer);
+        if count != 0 && crate::modules::ping::session::active() {
+            if let Some((buffer, length)) = first_wsabuf(buffers as usize) {
+                observe_session(peer, buffer, length, true);
+            }
+        }
     }
     let original: WsaSendToFn = transmute(WSA_ORIG.load(Ordering::Acquire));
     let result = original(
@@ -331,8 +345,13 @@ unsafe extern "system" fn recvfrom_detour(
     let original: RecvFromFn = transmute(RECV_ORIG.load(Ordering::Acquire));
     let result = original(s, buf, len, flags, from, fromlen);
     // Read only what the call returned; nothing is changed.
-    if result > 0 && !fromlen.is_null() {
-        observe_session(from, *fromlen, buf, result.min(len), false);
+    if result > 0 && crate::modules::ping::session::active() {
+        let peer = copy_array(fromlen as usize, 0)
+            .map(i32::from_ne_bytes)
+            .and_then(|length| address(from as usize, length));
+        if let Some(peer) = peer {
+            observe_session(peer, buf as usize, result.min(len), false);
+        }
     }
     IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     result
@@ -535,7 +554,7 @@ static BROADCASTS: Mutex<(u64, Vec<[u8; 4]>)> = Mutex::new((0, Vec::new()));
 /// milliseconds) never runs on the render thread that draws the server HUD.
 /// The lock is not held during the query.
 pub fn refresh() {
-    let now = unsafe { GetTickCount64() };
+    let now = tick_ms();
     let at = BROADCASTS.lock().unwrap_or_else(|e| e.into_inner()).0;
     if at != 0 && now.saturating_sub(at) < BROADCAST_REFRESH_MS {
         return;
@@ -567,14 +586,14 @@ fn local_broadcasts() -> Vec<[u8; 4]> {
 /// The address of the connected server, if packets are streaming to one.
 pub fn current() -> Option<String> {
     let broadcasts = local_broadcasts();
-    best(&table(), unsafe { GetTickCount64() }, &broadcasts)
+    best(&table(), tick_ms(), &broadcasts)
 }
 
 /// Every destination sent to recently with its packets per second, busiest
 /// first, for diagnostics. Subnet broadcasts are included and marked.
 pub fn recent() -> Vec<(String, u32)> {
     let broadcasts = local_broadcasts();
-    let now = unsafe { GetTickCount64() };
+    let now = tick_ms();
     let mut rows: Vec<(String, u32)> = table()
         .iter()
         .filter(|e| e.current(now))
@@ -594,6 +613,30 @@ pub fn recent() -> Vec<(String, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_socket_metadata_and_rejects_unreadable_buffers() {
+        let mut ipv4 = [0u8; 16];
+        ipv4[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+        ipv4[2..4].copy_from_slice(&19132u16.to_be_bytes());
+        ipv4[4..8].copy_from_slice(&[192, 168, 1, 20]);
+        assert_eq!(
+            address(ipv4.as_ptr() as usize, 16),
+            Some((AF_INET, v4(192, 168, 1, 20), 19132))
+        );
+        assert_eq!(address(ipv4.as_ptr() as usize, 7), None);
+        assert_eq!(address(1, 16), None);
+
+        let buffer = WSABUF {
+            len: 16,
+            buf: ipv4.as_mut_ptr(),
+        };
+        assert_eq!(
+            first_wsabuf(&buffer as *const WSABUF as usize),
+            Some((ipv4.as_ptr() as usize, 16))
+        );
+        assert_eq!(first_wsabuf(1), None);
+    }
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
         let mut addr = [0u8; 16];

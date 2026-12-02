@@ -46,6 +46,9 @@ pub(in crate::game) fn available() -> Result<(), String> {
                 stack_vt: base + stack_vt,
                 scope_vts: scope_vts.map(|vt| base + vt),
             };
+            // SAFETY: `n.manager_vt` is the inventory-manager vtable derived from this build's code
+            // and verified by `compatibility::derive` to lie in `.rdata` with its +0x28 slot
+            // holding the begin function, so the read stays in mapped image memory.
             if unsafe { read::<usize>(n.manager_vt + 0x28) } != n.begin {
                 return Err("inventory request vtable mismatch".into());
             }
@@ -62,6 +65,14 @@ struct Stack {
     dtor: usize,
 }
 impl Stack {
+    /// # Safety
+    ///
+    /// Game thread, inside the input update that supplied `source` (invariant 3). `source` must be
+    /// a live ItemStack slot inside the validated inventory vector (callers pass `begin + slot *
+    /// 0x98` from a checked 36-slot vector). The verified copy constructor builds the copy in place
+    /// in this boxed, 16-aligned 0xA0-byte buffer, which never moves and is larger than the
+    /// analyzed ItemStack; the destructor is taken from the verified ItemStack vtable (invariants 2
+    /// and 5).
     unsafe fn copy(n: &Native, source: usize) -> Self {
         // C++ holds internal self-relative SBO pointers: storage must never move.
         let mut s = Self {
@@ -78,6 +89,9 @@ impl Stack {
 }
 impl Drop for Stack {
     fn drop(&mut self) {
+        // SAFETY: `dtor` is the verified ItemStack destructor and the boxed buffer holds the stack
+        // `copy` constructed in place (it never moved), so it is destroyed exactly once, without
+        // freeing (flag 0), on the thread that made it.
         unsafe {
             let f: unsafe extern "system" fn(usize, u32) = std::mem::transmute(self.dtor);
             f(self.ptr(), 0);
@@ -92,6 +106,13 @@ struct Scope {
     destroy: usize,
 }
 impl Scope {
+    /// # Safety
+    ///
+    /// Game thread, inside the input update (invariant 3), with `manager` the inventory request
+    /// manager validated by the caller (its vtable is the verified one and no request is active).
+    /// The verified begin function constructs a request scope in the boxed 0x50-byte buffer, which
+    /// is accepted only if its vtable is one of the two closure vtables verified for this build,
+    /// whose +0x10/+0x20 entries are then read from `.rdata` (invariants 2 and 5).
     unsafe fn begin(n: &Native, manager: usize) -> Result<Self, &'static str> {
         let mut buffer = Box::new(ScopeBuffer([0; 0x50]));
         let f: unsafe extern "system" fn(usize, usize) -> usize = std::mem::transmute(n.begin);
@@ -114,6 +135,11 @@ impl Scope {
 }
 impl Drop for Scope {
     fn drop(&mut self) {
+        // SAFETY: The buffer holds a scope the verified begin function constructed with one of the
+        // verified closure vtables (checked in `begin`), so +0x38/+0x40 are its inline
+        // `std::function` object and armed flag. The closure's invoke and destroy entries are each
+        // called once, and destroy is told not to free (flag 0) because the Rust box owns the
+        // storage.
         unsafe {
             let at = self.buffer.0.as_mut_ptr() as usize;
             let object = read::<usize>(at + 0x38);
@@ -127,6 +153,11 @@ impl Drop for Scope {
     }
 }
 /// The caller has revalidated item identities and owns the game's input tick.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update that owns this tick, after the caller revalidated
+/// both items' identities (invariant 3); see [`swap_in`].
 pub(in crate::game) unsafe fn swap(
     player: usize,
     source: usize,
@@ -137,6 +168,14 @@ pub(in crate::game) unsafe fn swap(
     };
     swap_in(n, player, source, destination)
 }
+/// # Safety
+///
+/// Game thread, inside the native input update (invariant 3), with `n` derived and cross-checked
+/// for this build (invariant 2). `player` need not be valid: the player (through its request
+/// manager at +0xAE0), proxy, container (vtable getters and owner back link), 36-slot vector and
+/// manager are validated before any native call, and no read batch spans one. The copies, the
+/// request scope and the two `set` calls then run in the game's own order, with both copies and the
+/// scope destroyed on every return path, so item ownership stays with the game (invariant 5).
 unsafe fn swap_in(
     n: &Native,
     player: usize,
@@ -201,6 +240,10 @@ mod tests {
     static DTORS: AtomicUsize = AtomicUsize::new(0);
     static SETS: AtomicUsize = AtomicUsize::new(0);
     static FINISHED: AtomicUsize = AtomicUsize::new(0);
+    /// # Safety
+    ///
+    /// `at` must be valid for an unaligned write of `T`; the tests pass addresses inside their own
+    /// live arrays and buffers.
     unsafe fn put<T>(at: usize, value: T) {
         (at as *mut T).write_unaligned(value);
     }
@@ -209,16 +252,27 @@ mod tests {
             VALID.store(false, Ordering::Relaxed);
         }
     }
+    /// # Safety
+    ///
+    /// `to` must be a writable buffer of at least 0x98 bytes and `from` a readable 0x98-byte fake
+    /// stack: the swap passes its boxed copy buffer and a fixture slot.
     unsafe extern "system" fn copy(to: usize, from: usize) -> usize {
         std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, 0x98);
         put(to + 0x80, to + 0x88);
         COPIES.fetch_add(1, Ordering::Relaxed);
         to
     }
+    /// # Safety
+    ///
+    /// `at` must be a buffer that `copy` filled (it reads +0x80).
     unsafe extern "system" fn dtor(at: usize, flags: u32) {
         check(flags == 0 && read::<usize>(at + 0x80) == at + 0x88);
         DTORS.fetch_add(1, Ordering::Relaxed);
     }
+    /// # Safety
+    ///
+    /// `manager` must be a fake manager of at least 0x58 bytes and `out` a writable scope buffer of
+    /// at least 0x41 bytes; the swap passes the fixture's manager and its boxed scope buffer.
     unsafe extern "system" fn begin(manager: usize, out: usize) -> usize {
         put(manager + 0x50, -4i32);
         put(out, read::<usize>(manager + 8));
@@ -227,15 +281,27 @@ mod tests {
         put(out + 0x40, 1u8);
         out
     }
+    /// # Safety
+    ///
+    /// `at` must be a scope buffer filled by `begin`, whose manager pointer at +8 is the live fake
+    /// manager.
     unsafe extern "system" fn finish(at: usize) {
         let manager = read::<usize>(at + 8);
         check(read::<usize>(at + 0x38) == at && read::<i32>(manager + 0x50) == -4);
         put(manager + 0x50, 0i32);
         FINISHED.fetch_add(1, Ordering::Relaxed);
     }
+    /// # Safety
+    ///
+    /// A stand-in for the closure's destroy entry that ignores its object.
     unsafe extern "system" fn destroy(_: usize, free: u8) {
         check(free == 0);
     }
+    /// # Safety
+    ///
+    /// `container` must be the live fake container (slot vector at +0x198, player at +0x1B0) whose
+    /// player's manager at +0xAE0 is live, `slot` must be below 36, and `stack` a 0x98-byte fake
+    /// stack.
     unsafe extern "system" fn set(container: usize, slot: u32, stack: usize, flag: u32) {
         let player = read::<usize>(container + 0x1b0);
         let manager = read::<usize>(player + 0xae0);
@@ -290,6 +356,9 @@ mod tests {
         container[0x1b0 / 8] = player;
         let a = slots.as_mut_ptr() as usize;
         let b = a + 10 * 0x98;
+        // SAFETY: `slots`, `manager`, `container`, `proxy`, `player` and the vtable arrays are live
+        // locals forming a fake inventory, `n` points every native entry at the test functions
+        // above, which only touch those arrays, and every `put` lands inside them.
         unsafe {
             put(a, n.stack_vt);
             put(b, n.stack_vt);

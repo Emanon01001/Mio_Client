@@ -2,11 +2,11 @@
 //! verified getBrightness function. No floor/radius scan or chunk creation.
 use super::{binding, GET_BLOCK};
 use crate::game::{self, layout::image, memory::ReadBatch, read};
+use crate::platform::time::tick_ms;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 static ON: AtomicBool = AtomicBool::new(false);
 static LAST: AtomicU64 = AtomicU64::new(0);
 static SAMPLE: Mutex<Option<(u64, DebugLight)>> = Mutex::new(None);
@@ -37,16 +37,24 @@ pub(crate) fn debug_snapshot(owner: (usize, u32), position: [i32; 3]) -> Option<
     }
     let sample = SAMPLE.lock().ok()?;
     let (at, value) = (*sample)?;
-    (value.owner == owner
-        && value.position == position
-        && unsafe { GetTickCount64() }.saturating_sub(at) < 500)
+    (value.owner == owner && value.position == position && tick_ms().saturating_sub(at) < 500)
         .then_some(value)
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `at` need not be valid: the byte holding the nibble
+/// is checked readable before it is read.
 unsafe fn nibble(m: &mut ReadBatch, at: usize, index: usize) -> Option<u8> {
     let byte = at.checked_add(index / 2)?;
     m.readable(byte, 1)
         .then(|| (read::<u8>(byte) >> ((index & 1) * 4)) & 15)
 }
+/// # Safety
+///
+/// Game thread, inside the callback in which the chunk query returned `chunk` (invariant 3).
+/// `chunk` need not be valid: its first 0x151A bytes (covering the section vector and the fallback
+/// light bytes at +0x1518/+0x1519) and the selected 0x68-byte section are checked readable before
+/// being read, and each light nibble is read through `nibble`.
 unsafe fn chunk_light(m: &mut ReadBatch, chunk: usize, min: i32, p: [i32; 3]) -> Option<(u8, u8)> {
     if !m.readable(chunk, 0x151a) {
         return None;
@@ -90,11 +98,18 @@ unsafe fn chunk_light(m: &mut ReadBatch, chunk: usize, min: i32, p: [i32; 3]) ->
     };
     Some((sky, block))
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, on an analyzed build (`set_debug_active` requires
+/// `build_name`), with `player` the live local player (invariant 3): its registry and entity fields
+/// (+0x10/+0x18) are read without a check, which every local player object covers. `binding`
+/// validates the block source, and the chunk query in its verified vtable's slot 0x148 is called
+/// only after that slot is checked readable and found inside the main image (invariants 2 and 5).
 pub(in crate::game) unsafe fn sample_debug(player: usize) {
     if !ON.load(Ordering::Acquire) {
         return;
     }
-    let now = GetTickCount64();
+    let now = tick_ms();
     if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 100 {
         return;
     }
@@ -146,6 +161,9 @@ mod tests {
         let mut sections = vec![0u8; 4 * 0x68];
         let sky = vec![0x93u8; 2048];
         let block = vec![0x27u8; 2048];
+        // SAFETY: `chunk`, `sections`, `sky` and `block` are live heap buffers; every write lands
+        // inside `chunk` (+0x1C8/+0x1D0) or one of the four 0x68-byte sections, and `chunk_light`
+        // validates every read.
         unsafe {
             let root = chunk.as_mut_ptr() as usize;
             let base = sections.as_mut_ptr() as usize;

@@ -181,6 +181,10 @@ fn choose(
                 .flatten()
         })
 }
+/// # Safety
+///
+/// Game thread, inside the input callback that supplied `player` (invariant 3). `player` need not
+/// be valid: the hotbar readers in `items` validate the whole chain.
 pub(in crate::game) unsafe fn restore_allowed(player: usize, slot: usize, now: u64) -> bool {
     !requested(now)
         || items::hotbar_item(player, slot).map_or_else(
@@ -189,6 +193,13 @@ pub(in crate::game) unsafe fn restore_allowed(player: usize, slot: usize, now: u
         )
 }
 /// Actions calls this only while other item helpers do not own the hotbar.
+///
+/// # Safety
+///
+/// Game thread, inside the native input update, while no other item helper owns the hotbar
+/// (invariant 3). The player's world fields are read after `readable(player, 0x1C)`, items are read
+/// through `items`, and a swap goes through `inventory_transfer::swap`, which validates everything
+/// before calling the game.
 pub(in crate::game) unsafe fn sample(player: usize, active: bool, now: u64, force: bool) {
     if !requested(now) {
         return;
@@ -368,7 +379,7 @@ pub fn status() -> String {
     )
 }
 pub fn diagnostic() -> String {
-    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let now = crate::platform::time::tick_ms();
     let Ok(s) = STATE.try_lock() else {
         return "durabilityguard: sampling".into();
     };

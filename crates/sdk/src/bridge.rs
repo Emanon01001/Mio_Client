@@ -53,7 +53,7 @@ impl Drop for Pending {
 }
 
 #[derive(Clone)]
-pub struct Bridge(Arc<Mutex<Shared>>);
+pub struct Bridge(Arc<Inner>);
 impl Bridge {
     pub fn new() -> (Game, Self) {
         Self::with_clock(|| {
@@ -63,25 +63,28 @@ impl Bridge {
     }
     /// Supply an unscaled monotonic clock so game timer hooks do not affect expiry.
     pub fn with_clock(clock: fn() -> u64) -> (Game, Self) {
-        let shared = Arc::new(Mutex::new(Shared {
-            attached: true,
-            active: false,
-            world: None,
-            player: None,
-            commands: VecDeque::new(),
-            messages: VecDeque::new(),
-            message_id: 0,
-            chat_error: Some("chat backend has not started".into()),
-            command_error: None,
-            observations: None,
-            world_epoch: 0,
+        let shared = Arc::new(Inner {
             clock,
-        }));
+            state: Mutex::new(Shared {
+                attached: true,
+                active: false,
+                world: None,
+                player: None,
+                commands: VecDeque::new(),
+                messages: VecDeque::new(),
+                message_id: 0,
+                chat_error: Some("chat backend has not started".into()),
+                command_error: None,
+                observations: None,
+                world_epoch: 0,
+            }),
+        });
         (Game(Arc::clone(&shared)), Self(shared))
     }
     /// Publish from the native game thread, before draining commands.
     pub fn publish(&self, world: Option<World>, player: Option<Player>, active: bool) {
-        publish(&mut lock(&self.0), world, player, active);
+        let now = (self.0.clock)();
+        publish(&mut lock(&self.0.state), world, player, active, now);
     }
     /// Publish and collect commands under one lock, with the same validation as
     /// `publish` followed by `drain`. Useful on every native input tick.
@@ -91,25 +94,32 @@ impl Bridge {
         player: Option<Player>,
         active: bool,
     ) -> Vec<Pending> {
-        let mut shared = lock(&self.0);
-        publish(&mut shared, world, player, active);
-        drain(&mut shared)
+        let now = (self.0.clock)();
+        let mut shared = lock(&self.0.state);
+        publish(&mut shared, world, player, active, now);
+        drain(&mut shared, now)
     }
     pub fn drain(&self) -> Vec<Pending> {
-        drain(&mut lock(&self.0))
+        let now = (self.0.clock)();
+        drain(&mut lock(&self.0.state), now)
     }
 
     pub fn chat_available(&self, result: std::result::Result<(), String>) {
-        lock(&self.0).chat_error = result.err();
+        lock(&self.0.state).chat_error = result.err();
     }
+    /// Mark the command backend available or fail requests still in its queue.
     pub fn commands_available(&self, result: std::result::Result<(), String>) {
-        lock(&self.0).command_error = result.err();
+        let mut shared = lock(&self.0.state);
+        shared.command_error = result.err();
+        if let Some(reason) = shared.command_error.clone() {
+            shared.reject_pending(Error::Unavailable(reason));
+        }
     }
     /// Install an optional host backend. Existing SDK-only hosts need not
     /// provide one; player(), commands and chat keep their previous behaviour.
     pub fn set_observation_backend(&self, backend: Arc<dyn ObservationBackend>) {
         let retired = {
-            let mut shared = lock(&self.0);
+            let mut shared = lock(&self.0.state);
             if shared.attached {
                 shared.observations.replace(backend)
             } else {
@@ -120,7 +130,7 @@ impl Bridge {
         drop(retired);
     }
     pub fn push_chat(&self, direction: ChatDirection, sender: Option<String>, text: String) {
-        let mut shared = lock(&self.0);
+        let mut shared = lock(&self.0.state);
         if !shared.attached {
             return;
         }
@@ -138,7 +148,7 @@ impl Bridge {
     }
     pub fn close(&self) {
         let retired = {
-            let mut shared = lock(&self.0);
+            let mut shared = lock(&self.0.state);
             shared.attached = false;
             shared.player = None;
             shared.reject_pending(Error::Detached);
@@ -150,7 +160,13 @@ impl Bridge {
     }
 }
 
-fn publish(shared: &mut Shared, world: Option<World>, player: Option<Player>, active: bool) {
+fn publish(
+    shared: &mut Shared,
+    world: Option<World>,
+    player: Option<Player>,
+    active: bool,
+    now: u64,
+) {
     if !shared.attached {
         return;
     }
@@ -159,16 +175,17 @@ fn publish(shared: &mut Shared, world: Option<World>, player: Option<Player>, ac
         shared.reject_pending(Error::WorldChanged);
     }
     shared.world = world;
-    shared.player = player
+    shared.player = world
+        .and(player)
         .filter(|p| p.is_finite())
-        .map(|p| (p, (shared.clock)()));
+        .map(|p| (p, now));
     shared.active = active;
     if !active {
         shared.reject_pending(Error::Paused);
     }
 }
-fn drain(shared: &mut Shared) -> Vec<Pending> {
-    if let Err(error) = shared.ready() {
+fn drain(shared: &mut Shared, now: u64) -> Vec<Pending> {
+    if let Err(error) = shared.ready(now) {
         shared.reject_pending(error);
         return Vec::new();
     }
@@ -176,7 +193,7 @@ fn drain(shared: &mut Shared) -> Vec<Pending> {
     while let Some(pending) = shared.commands.pop_front() {
         if Some(pending.world) != shared.world {
             pending.fail(Error::WorldChanged);
-        } else if (shared.clock)().saturating_sub(pending.queued) > COMMAND_AGE_MS {
+        } else if now.saturating_sub(pending.queued) > COMMAND_AGE_MS {
             pending.fail(Error::Expired);
         } else {
             ready.push(pending);

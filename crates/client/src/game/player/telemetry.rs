@@ -94,6 +94,11 @@ fn advance(s: &mut State, f: Frame, stats: bool, death: bool, dimension: Option<
     }
     s.previous = Some(f);
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while `player` is the live local player (invariant
+/// 3), on an analyzed build. The player is checked readable through +0x250, which covers the state
+/// (+0x240) and AABB (+0x248) pointers, and both components are checked readable before being read.
 pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
     let stats = STATS.load(Ordering::Relaxed);
     let death = DEATH.load(Ordering::Relaxed);

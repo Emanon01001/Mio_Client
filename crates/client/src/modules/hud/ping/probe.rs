@@ -4,8 +4,8 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
+use crate::platform::time::tick_ms;
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 const MAGIC: [u8; 16] = [
     0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78,
@@ -76,7 +76,7 @@ fn run(peer: SocketAddr, guid: u64, cancelled: impl Fn() -> bool) -> io::Result<
     if cancelled() {
         return Ok(Reading::Cancelled);
     }
-    let sent_at = unsafe { GetTickCount64() };
+    let sent_at = tick_ms();
     if socket.send(&bytes)? != bytes.len() {
         return Err(io::Error::other("Pingの送信が完了しませんでした"));
     }
@@ -86,7 +86,7 @@ fn run(peer: SocketAddr, guid: u64, cancelled: impl Fn() -> bool) -> io::Result<
         if cancelled() {
             return Ok(Reading::Cancelled);
         }
-        if unsafe { GetTickCount64() }.saturating_sub(sent_at) >= TIMEOUT_MS {
+        if tick_ms().saturating_sub(sent_at) >= TIMEOUT_MS {
             return Ok(Reading::Timeout);
         }
         match socket.recv(&mut buffer) {

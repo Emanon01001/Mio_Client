@@ -2,6 +2,7 @@
 mod debug;
 use super::{binding, block_name, full_support, GetBlock, World, GET_BLOCK};
 use crate::game::{layout::image, patch, read, readable};
+use crate::platform::time::tick_ms;
 use crate::signatures::BLOCK_LIGHT_SIGNATURE;
 pub(in crate::game) use debug::sample_debug;
 pub(crate) use debug::{debug_snapshot, set_debug_active};
@@ -13,7 +14,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 type Brightness = unsafe extern "system" fn(usize, *mut u8, *const [i32; 3], u8, bool) -> usize;
 type LoadedChunk = unsafe extern "system" fn(usize, *const [i32; 2]) -> usize;
 static GET_LIGHT: OnceLock<Result<usize, String>> = OnceLock::new();
@@ -93,10 +93,16 @@ pub fn snapshot() -> Option<Arc<Vec<Cell>>> {
     }
     let g = SNAPSHOT.lock().ok()?;
     let (at, cells) = g.as_ref()?;
-    (unsafe { GetTickCount64() }.saturating_sub(*at) < 1500).then(|| Arc::clone(cells))
+    (tick_ms().saturating_sub(*at) < 1500).then(|| Arc::clone(cells))
 }
 /// Two air cells above a recognized full floor. This is a lighting candidate,
 /// not a guarantee: biome, mob type, player distance and floor rules still apply.
+///
+/// # Safety
+///
+/// Game thread, inside the callback in which `binding` produced `source` (invariant 3), with `get`
+/// the verified BlockSource getter (invariant 2), called with that source as `this` (invariant 5).
+/// Block names are read through `block_name`, which validates every read.
 unsafe fn floor(
     get: GetBlock,
     source: usize,
@@ -116,11 +122,19 @@ unsafe fn floor(
         && get(source, &p) == air
         && get(source, &[p[0], p[1] + 1, p[2]]) == air
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while the local player and its dimension are live
+/// (invariant 3). `binding` validates the block source; its vtable must lie in the main image, the
+/// loaded-chunk query is taken from that verified vtable's slot 0x148 (as on the analyzed builds)
+/// and called only if it lies in the image, and the light query found by `BLOCK_LIGHT_SIGNATURE`
+/// writes into owned `u8` locals (invariants 2, 5 and 6). The dimension's darkness byte is read
+/// after a readability check.
 pub(in crate::game) unsafe fn sample(player: usize, center: [i32; 3]) {
     if !ON.load(Ordering::Acquire) {
         return;
     }
-    let now = GetTickCount64();
+    let now = tick_ms();
     if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 32 {
         return;
     }

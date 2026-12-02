@@ -1,5 +1,6 @@
 //! Read-only GameMode mining state. Only sampled on the existing game HUD hook.
 use crate::game::{blocks, known_build, memory::ReadBatch, patch, read};
+use crate::platform::time::tick_ms;
 use crate::signatures::{
     MINING_CONTINUE_SIGNATURE, MINING_PROGRESS_SIGNATURE, MINING_STOP_SIGNATURE,
     MINING_TARGET_SIGNATURE,
@@ -8,7 +9,6 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Mutex, OnceLock,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 const MODE: usize = 0xAC8; // Same verified LocalPlayer->GameMode as combat.
 struct Native {
     stop: usize,
@@ -38,16 +38,32 @@ pub fn available() -> Result<(), String> {
             let add = patch::find(MINING_PROGRESS_SIGNATURE)?;
             let target = patch::find(MINING_TARGET_SIGNATURE)?;
             let continuation = patch::find(MINING_CONTINUE_SIGNATURE)?;
+            // SAFETY: `stop` is the `MINING_STOP_SIGNATURE` match inside the main image's mapped,
+            // read-only code; +19 is within the matched instruction bytes.
             let progress = unsafe { read::<u8>(stop + 19) } as usize;
+            // SAFETY: `target` is the `MINING_TARGET_SIGNATURE` match inside the main image's
+            // mapped, read-only code; +4 is within the matched instruction bytes.
             let position = unsafe { read::<u8>(target + 4) } as usize;
+            // SAFETY: `target` is the `MINING_TARGET_SIGNATURE` match inside mapped image code; the
+            // 4-byte displacement at +41 is within the matched function.
             let active = unsafe { read::<u32>(target + 41) } as usize;
             if progress != 0x24
                 || position != 0x10
                 || active != 0xB4A
+                // SAFETY: `stop` is the `MINING_STOP_SIGNATURE` match inside mapped image code; +35
+                // is within the matched instruction bytes.
                 || unsafe { read::<u8>(stop + 35) } as usize != progress
+                // SAFETY: `add` is the `MINING_PROGRESS_SIGNATURE` match inside mapped image code;
+                // +8 is within the matched instruction bytes.
                 || unsafe { read::<u8>(add + 8) } as usize != progress
+                // SAFETY: `add` is the `MINING_PROGRESS_SIGNATURE` match inside mapped image code;
+                // +13 is within the matched instruction bytes.
                 || unsafe { read::<u8>(add + 13) } as usize != progress
+                // SAFETY: `target` is the `MINING_TARGET_SIGNATURE` match inside mapped image code;
+                // +16 is within the matched instruction bytes.
                 || unsafe { read::<u8>(target + 16) } as usize != position + 4
+                // SAFETY: `target` is the `MINING_TARGET_SIGNATURE` match inside mapped image code;
+                // +28 is within the matched instruction bytes.
                 || unsafe { read::<u8>(target + 28) } as usize != position + 8
                 || !(continuation..continuation + 0x1000).contains(&add)
                 || !(continuation..continuation + 0x1000).contains(&target)
@@ -86,6 +102,12 @@ pub fn use_mining(on: bool) -> Result<(), String> {
 fn progress(value: f32, active: u8) -> Option<f32> {
     (active == 1 && value.is_finite() && (0. ..=2.).contains(&value)).then(|| value.min(1.))
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while `player` is the live local player (invariant
+/// 3). The player is checked readable through its GameMode field and its active flag, and the
+/// GameMode through 0x28 bytes with this build's verified vtable entries, so the progress (+0x24)
+/// and position (+0x10) fields read are inside checked ranges.
 pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
     if USERS.load(Ordering::Relaxed) == 0 || now.saturating_sub(LAST.load(Ordering::Relaxed)) < 50 {
         return;
@@ -139,7 +161,7 @@ pub fn snapshot() -> Option<Reading> {
     }
     let slot = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     slot.as_ref()
-        .filter(|(at, _)| unsafe { GetTickCount64() }.saturating_sub(*at) < 250)
+        .filter(|(at, _)| tick_ms().saturating_sub(*at) < 250)
         .map(|(_, r)| r.clone())
 }
 #[cfg(test)]

@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 use hudhook::imgui::Ui;
 use serde::{Deserialize, Serialize};
 
+use crate::app::settings_file;
 use crate::game::telemetry;
 use crate::game::world::{self, Realm};
 use crate::modules::settings::{Detail, Value};
@@ -50,6 +51,13 @@ impl Waypoint {
             (Some(own), Some(current)) => own == current,
             _ => true,
         }
+    }
+
+    fn distance_from(&self, (x, y, z): (i32, i32, i32)) -> f64 {
+        let dx = f64::from(self.x) - f64::from(x);
+        let dy = f64::from(self.y) - f64::from(y);
+        let dz = f64::from(self.z) - f64::from(z);
+        (dx * dx + dy * dy + dz * dz).sqrt()
     }
 }
 
@@ -153,11 +161,33 @@ impl Store {
 
 struct State {
     path: Option<PathBuf>,
+    write_error: Option<String>,
     store: Store,
+}
+
+impl State {
+    fn from_file(path: PathBuf) -> Self {
+        let (store, write_error) = match settings_file::load::<Store>(&path) {
+            Ok(store) => (store, None),
+            Err(e) => {
+                log!(
+                    "waypoints: {} is invalid ({e}) - starting empty",
+                    path.display()
+                );
+                (Store::default(), Some(e))
+            }
+        };
+        Self {
+            path: Some(path),
+            write_error,
+            store,
+        }
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     path: None,
+    write_error: None,
     store: Store { list: Vec::new() },
 });
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -187,29 +217,24 @@ fn state() -> MutexGuard<'static, State> {
 
 /// Loads the saved waypoints from `dir` (the DLL's folder).
 fn load(dir: &Path) {
-    let path = dir.join(FILE_NAME);
-    let store = match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-            log!(
-                "waypoints: {} is invalid ({e}) - starting empty",
-                path.display()
-            );
-            Store::default()
-        }),
-        Err(_) => Store::default(),
-    };
-    let mut state = state();
-    state.path = Some(path);
-    state.store = store;
+    let loaded = State::from_file(dir.join(FILE_NAME));
+    *state() = loaded;
 }
 
 fn save(state: &State) {
     let Some(path) = &state.path else {
         return;
     };
+    if let Some(error) = &state.write_error {
+        log!(
+            "ウェイポイントの変更はこのセッションのみ有効です（元のファイルを保持）: {}: {error}",
+            path.display()
+        );
+        return;
+    }
     let result = toml::to_string(&state.store)
         .map_err(|e| e.to_string())
-        .and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string()));
+        .and_then(|text| settings_file::replace(path, &text).map_err(|e| e.to_string()));
     if let Err(e) = result {
         log!("ウェイポイントを保存できません: {}: {e}", path.display());
     }
@@ -236,13 +261,7 @@ pub fn command(args: &[&str]) {
                 // A distance only means something within one dimension.
                 let distance = here
                     .filter(|_| w.dimension.is_none() || w.dimension == current)
-                    .map(|(x, y, z)| {
-                        let d = [w.x - x, w.y - y, w.z - z].map(|v| v as f64);
-                        format!(
-                            "  {:.0} m",
-                            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-                        )
-                    });
+                    .map(|position| format!("  {:.0} m", w.distance_from(position)));
                 log!(
                     "  {:<24} {} {} {}  [{}]{}",
                     w.name,
@@ -728,5 +747,35 @@ mod tests {
         assert_eq!(parse_position(&["1", "2"]), None);
         assert_eq!(parse_position(&["1", "2.5", "3"]), None);
         assert_eq!(parse_position(&["a", "b", "c"]), None);
+    }
+
+    #[test]
+    fn distance_handles_opposite_ends_of_the_coordinate_range() {
+        let mut store = Store::default();
+        store
+            .set("extreme", [i32::MIN, 64, i32::MAX], None)
+            .unwrap();
+        let waypoint = &store.list[0];
+        assert_eq!(
+            waypoint.distance_from((i32::MAX, 64, i32::MAX)),
+            4_294_967_295.0
+        );
+        assert_eq!(waypoint.distance_from((i32::MIN + 3, 68, i32::MAX)), 5.0);
+    }
+
+    #[test]
+    fn waypoint_edits_keep_a_file_that_could_not_be_loaded() {
+        let dir =
+            std::env::temp_dir().join(format!("mio-invalid-waypoints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let original = b"[[waypoint]]\nname = 'home'\nx =";
+        std::fs::write(&path, original).unwrap();
+        let mut state = State::from_file(path.clone());
+        state.store.set("new", [0; 3], None).unwrap();
+        save(&state);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

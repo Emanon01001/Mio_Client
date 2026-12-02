@@ -2,12 +2,12 @@
 //! `\\.\pipe\discord-ipc-N` that the Discord client listens on.
 //!
 //! One background thread owns the pipe; the module only hands it the wanted
-//! activity. Reads never block (`PeekNamedPipe` first) and the thread checks
-//! its stop flag every `POLL`, so disabling the module or ejecting the client
-//! joins it promptly.
+//! activity. The connection uses nonblocking pipe operations and bounds how
+//! long it retries a write, including the final activity clear.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+use windows_sys::Win32::System::Pipes::{
+    PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+};
 
 pub(super) const PIPE_PREFIX: &str = r"\\.\pipe\discord-ipc-";
 
@@ -31,6 +34,8 @@ const RETRY: Duration = Duration::from_secs(15);
 const MIN_UPDATE_GAP: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(100);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_FRAMES_PER_POLL: usize = 32;
 
 /// One frame: opcode and payload length (little-endian u32 each), then JSON.
 pub(super) fn encode(op: u32, payload: &Value) -> Vec<u8> {
@@ -102,8 +107,15 @@ struct Connection {
 }
 
 impl Connection {
-    fn send(&mut self, op: u32, payload: &Value) -> io::Result<()> {
-        self.pipe.write_all(&encode(op, payload))
+    fn send(&mut self, op: u32, payload: &Value, stop: Option<&AtomicBool>) -> io::Result<()> {
+        let frame = encode(op, payload);
+        if frame.len() > 8 + MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame too large",
+            ));
+        }
+        write_frame(&mut self.pipe, &frame, stop, SEND_TIMEOUT)
     }
 
     /// The bytes waiting in the pipe (copied into `peek`, up to its length)
@@ -154,6 +166,38 @@ impl Connection {
     }
 }
 
+/// A nonblocking byte-mode pipe can accept part of a frame or write zero bytes.
+fn write_frame(
+    pipe: &mut impl Write,
+    mut bytes: &[u8],
+    stop: Option<&AtomicBool>,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !bytes.is_empty() {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Discord RPC stopped",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Discord pipe write timed out",
+            ));
+        }
+        match pipe.write(bytes) {
+            Ok(0) => std::thread::sleep(remaining.min(POLL)),
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
@@ -166,17 +210,35 @@ fn connect(prefix: &str, client_id: &str, stop: &AtomicBool) -> Result<Connectio
             OpenOptions::new()
                 .read(true)
                 .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
                 .open(format!("{prefix}{i}"))
                 .ok()
         })
         .ok_or("Discordが起動していません（Discordを起動すると自動で接続します）")?;
+    let lost = |e: io::Error| format!("Discordとの接続に失敗しました: {e}");
+    let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    // SAFETY: the open pipe and the mode variable both outlive the call.
+    if unsafe {
+        SetNamedPipeHandleState(
+            pipe.as_raw_handle(),
+            &mode,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        return Err(lost(io::Error::last_os_error()));
+    }
     let mut connection = Connection {
         pipe,
         client_id: client_id.to_string(),
     };
-    let lost = |e: io::Error| format!("Discordとの接続に失敗しました: {e}");
     connection
-        .send(HANDSHAKE, &json!({ "v": 1, "client_id": client_id }))
+        .send(
+            HANDSHAKE,
+            &json!({ "v": 1, "client_id": client_id }),
+            Some(stop),
+        )
         .map_err(lost)?;
     let deadline = Instant::now() + READY_TIMEOUT;
     while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
@@ -188,7 +250,7 @@ fn connect(prefix: &str, client_id: &str, stop: &AtomicBool) -> Result<Connectio
                     text(&payload, "message")
                 ))
             }
-            Some((PING, payload)) => connection.send(PONG, &payload).map_err(lost)?,
+            Some((PING, payload)) => connection.send(PONG, &payload, Some(stop)).map_err(lost)?,
             Some(_) => {}
             None => std::thread::sleep(POLL),
         }
@@ -311,9 +373,17 @@ fn run(shared: &Shared, prefix: &str) {
         }
         if let Some(c) = connection.as_mut() {
             let result = (|| -> Result<(), String> {
-                while let Some((op, payload)) = c.poll().map_err(|e| e.to_string())? {
+                for _ in 0..MAX_FRAMES_PER_POLL {
+                    if shared.stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let Some((op, payload)) = c.poll().map_err(|e| e.to_string())? else {
+                        break;
+                    };
                     match op {
-                        PING => c.send(PONG, &payload).map_err(|e| e.to_string())?,
+                        PING => c
+                            .send(PONG, &payload, Some(&shared.stop))
+                            .map_err(|e| e.to_string())?,
                         CLOSE => return Err(text(&payload, "message")),
                         FRAME if payload["evt"] == "ERROR" => shared.report(format!(
                             "Discordがエラーを返しました: {}",
@@ -325,8 +395,12 @@ fn run(shared: &Shared, prefix: &str) {
                 let due = last_send.is_none_or(|t| t.elapsed() >= MIN_UPDATE_GAP);
                 if sent != Some(wanted.revision) && due {
                     nonce += 1;
-                    c.send(FRAME, &set_activity(pid, nonce, wanted.activity.as_ref()))
-                        .map_err(|e| e.to_string())?;
+                    c.send(
+                        FRAME,
+                        &set_activity(pid, nonce, wanted.activity.as_ref()),
+                        Some(&shared.stop),
+                    )
+                    .map_err(|e| e.to_string())?;
                     sent = Some(wanted.revision);
                     last_send = Some(Instant::now());
                     shared.report(if wanted.activity.is_some() {
@@ -347,7 +421,7 @@ fn run(shared: &Shared, prefix: &str) {
     }
     // Leave the profile clean (Discord also clears it when the pipe closes).
     if let Some(c) = connection.as_mut() {
-        let _ = c.send(FRAME, &set_activity(pid, nonce + 1, None));
+        let _ = c.send(FRAME, &set_activity(pid, nonce + 1, None), None);
     }
 }
 
@@ -379,6 +453,35 @@ mod tests {
         assert_eq!(&frame[..4], &1u32.to_le_bytes());
         assert_eq!(&frame[4..8], &7u32.to_le_bytes());
         assert_eq!(&frame[8..], br#"{"a":1}"#);
+    }
+
+    #[test]
+    fn pipe_writes_complete_partial_progress_and_bound_backpressure() {
+        #[derive(Default)]
+        struct Writer {
+            data: Vec<u8>,
+            blocked: bool,
+        }
+        impl Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = if self.blocked { 0 } else { bytes.len().min(3) };
+                self.data.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut pipe = Writer::default();
+        write_frame(&mut pipe, b"one full frame", None, SEND_TIMEOUT).unwrap();
+        assert_eq!(pipe.data, b"one full frame");
+        pipe.blocked = true;
+        let error = write_frame(&mut pipe, b"body", None, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let stop = AtomicBool::new(true);
+        let error = write_frame(&mut pipe, b"body", Some(&stop), SEND_TIMEOUT).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(pipe.data, b"one full frame");
     }
 
     #[test]

@@ -6,12 +6,12 @@ use crate::game::{
     patch, read,
     world::{self, Realm},
 };
+use crate::platform::time::tick_ms;
 use crate::signatures::{CLOCK_HANDLE_SIGNATURE, LEVEL_TIME_SIGNATURE, WEATHER_FIELDS_SIGNATURE};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Mutex, OnceLock,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 mod metadata;
 mod sound;
 pub(crate) use metadata::details;
@@ -89,6 +89,9 @@ fn native() -> Result<&'static Native, String> {
             let time = patch::find(LEVEL_TIME_SIGNATURE)?;
             let clock_handle = patch::find(CLOCK_HANDLE_SIGNATURE)?;
             patch::find(WEATHER_FIELDS_SIGNATURE)?;
+            // SAFETY: `time` is the `LEVEL_TIME_SIGNATURE` match inside the main image's mapped,
+            // read-only code, and the instruction bytes read at +0x5C..+0x63 are within that
+            // function, so the reads stay in mapped image memory.
             unsafe {
                 let at = time + 0x5c;
                 if std::slice::from_raw_parts(at as *const u8, 3) != [0x48, 0x8d, 0x15] {
@@ -125,7 +128,7 @@ pub fn info() -> Option<Info> {
     }
     let guard = INFO.lock().unwrap_or_else(|e| e.into_inner());
     let v = guard.as_ref()?;
-    (unsafe { GetTickCount64() }.saturating_sub(v.at) < 2000).then_some(v.info)
+    (tick_ms().saturating_sub(v.at) < 2000).then_some(v.info)
 }
 pub(crate) fn reading_for_local(owner: (usize, u32)) -> Option<(u64, Info)> {
     if !wanted() {
@@ -133,9 +136,13 @@ pub(crate) fn reading_for_local(owner: (usize, u32)) -> Option<(u64, Info)> {
     }
     let guard = INFO.lock().unwrap_or_else(|e| e.into_inner());
     let value = guard.as_ref()?;
-    (value.owner == owner && unsafe { GetTickCount64() }.saturating_sub(value.at) <= 1000)
+    (value.owner == owner && tick_ms().saturating_sub(value.at) <= 1000)
         .then_some((value.at, value.info))
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `holder` need not be valid: its 0x18 bytes and the
+/// flag byte are each checked readable before being read.
 unsafe fn valid_handle(m: &mut ReadBatch, holder: usize) -> bool {
     if !m.readable(holder, 0x18) {
         return false;
@@ -143,6 +150,13 @@ unsafe fn valid_handle(m: &mut ReadBatch, holder: usize) -> bool {
     let flag = read::<usize>(holder + 8);
     m.readable(flag, 1) && read::<u8>(flag) == 1
 }
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3), with `n` resolved on an
+/// analyzed build (invariant 2). `player` need not be valid: every object on the chain (player,
+/// level, clock manager, handle map, clock, dimension, weather) is checked readable before its
+/// fields are read, and each vtable, accessor and handle must match this build's verified code
+/// before it is trusted; `n.key` lies in the main image.
 unsafe fn read_info(player: usize, n: &Native) -> Option<Info> {
     let mut m = ReadBatch::new();
     if !m.readable(player, 0x208) {
@@ -235,6 +249,11 @@ unsafe fn read_info(player: usize, n: &Native) -> Option<Info> {
         realm: world::realm().unwrap_or(Realm::Other),
     })
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while `player` is the live local player (invariant
+/// 3). The owner fields at +0x10/+0x18 are read only when [`read_info`] returned a reading, which
+/// required `player` to be readable for 0x208 bytes.
 pub(in crate::game) unsafe fn sample(player: usize, client: usize, position: [i32; 3], now: u64) {
     if !wanted() || now.saturating_sub(LAST.load(Ordering::Relaxed)) < 200 {
         return;

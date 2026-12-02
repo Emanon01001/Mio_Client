@@ -26,7 +26,7 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static INPUT_READY: AtomicBool = AtomicBool::new(false);
 
 fn clock() -> u64 {
-    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+    crate::platform::time::tick_ms()
 }
 pub fn game() -> Result<Game> {
     if STOPPING.load(Ordering::Acquire) {

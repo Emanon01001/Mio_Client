@@ -2,9 +2,9 @@
 use crate::modules::entity_kind;
 use crate::modules::settings::{Detail, Value};
 use crate::modules::{game, key_or_warn, Module, Param};
+use crate::platform::time::tick_ms;
 use crate::{api, config, log};
 use hudhook::imgui::Ui;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 mod projection;
 use super::origin;
 use projection::Projection;
@@ -134,7 +134,7 @@ impl Module for Radar {
             return;
         }
         let position: [f32; 3] = player.position.into();
-        let now = unsafe { GetTickCount64() };
+        let now = tick_ms();
         let moved = self.last_position.is_some_and(|p| {
             (0..3).map(|k| (p[k] - position[k]).powi(2)).sum::<f32>() > (self.range as f32).powi(2)
         });

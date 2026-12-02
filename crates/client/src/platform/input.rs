@@ -16,13 +16,13 @@ pub fn parse_key(name: &str) -> Option<u16> {
         return u16::from_str_radix(hex, 16).ok().filter(|&v| v <= 0xFF);
     }
     if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()) {
-        return (1..=24).contains(&n).then_some(0x70 + n - 1);
+        return (1..=24).contains(&n).then(|| 0x70 + n - 1);
     }
     if let Some(n) = name
         .strip_prefix("NUMPAD")
         .and_then(|n| n.parse::<u16>().ok())
     {
-        return (0..=9).contains(&n).then_some(0x60 + n);
+        return (0..=9).contains(&n).then(|| 0x60 + n);
     }
     if name.len() == 1 {
         let c = name.as_bytes()[0];
@@ -176,5 +176,14 @@ mod key_tests {
         }
         assert_eq!(key_name(0x26), "0x26");
         assert_eq!(display_key_name(0x26), "UP");
+    }
+
+    #[test]
+    fn rejects_out_of_range_function_and_numpad_keys() {
+        for name in ["F0", "F25", "F65535", "NUMPAD10", "NUMPAD65535"] {
+            assert_eq!(parse_key(name), None, "{name}");
+        }
+        assert_eq!(parse_key("F24"), Some(0x87));
+        assert_eq!(parse_key("NUMPAD0"), Some(0x60));
     }
 }

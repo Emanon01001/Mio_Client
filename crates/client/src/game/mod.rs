@@ -7,6 +7,36 @@
 //! players and skins; `player`: the local player's inventory, status and
 //! controls; `attack`: attacks and hits; `render`: camera and view hooks) and
 //! are re-exported here, so every one is addressed as `crate::game::<name>`.
+//!
+//! # Safety model
+//!
+//! Almost every `unsafe` in this tree rests on one of these invariants; the
+//! `// SAFETY:` comment at each site says which, and what makes it hold there.
+//!
+//! 1. **Checked reads.** [`memory::read`] dereferences without checking. Every
+//!    address it is given was first confirmed to be committed, readable,
+//!    non-guard memory for the full width of the read (`readable`,
+//!    `readable_span`, `ReadBatch::readable`, `span`), or is a field inside an
+//!    object range that was. The helpers in `memory` for copying strings,
+//!    addresses, and floats discard incomplete reads.
+//! 2. **Build-exact layouts.** Field offsets, vtable slots and function
+//!    addresses come from [`layout`](mod@layout), which resolves only on an analyzed build
+//!    (signatures matched and cross-checked, see `crate::signatures`). On any
+//!    other build every native path is disabled instead of guessing.
+//! 3. **Game thread, no retained pointers.** Native objects are touched only
+//!    inside callbacks the game itself makes on its own thread (the HUD/tick
+//!    hook, the input update, view getters, screen callbacks). Pointers never
+//!    outlive the callback; what leaves it is an owned copy (a snapshot).
+//! 4. **Hooks.** Each `unsafe extern "system" fn` detour is installed with
+//!    MinHook over a function found by signature on a known build, has that
+//!    function's exact ABI, is called only by the game, and forwards to the
+//!    original through the trampoline MinHook returned for it.
+//! 5. **Native calls.** Game functions are called only on the game thread,
+//!    through addresses or vtable slots from (2), with objects validated by
+//!    (1) and with the argument types the analyzed ABI uses.
+//! 6. **Win32 calls.** Out-parameters point at correctly sized, owned locals;
+//!    handles are owned and closed by their wrapper.
+#![warn(clippy::undocumented_unsafe_blocks)]
 mod actor;
 mod attack;
 mod level;
@@ -45,16 +75,16 @@ pub(crate) use layout::ACCESSOR_PATCH_OFFSET;
 pub(crate) use layout::SUPPORTED;
 pub use layout::{actions_build, available, init, known_build};
 use layout::{layout, Layout, LAYOUT};
-use memory::{copy_field, span};
+use memory::{copy_address, copy_f32, copy_f32s, span};
 pub(crate) use memory::{read, readable, string};
 use sdk::{sdk_frame, sdk_velocity};
 
 use crate::modules::patch;
+use crate::platform::time::tick_ms;
 use hudhook::mh::{MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_Initialize, MH_STATUS};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 /// Minimum time between entity snapshots.
 const SNAPSHOT_INTERVAL_MS: u64 = 8;
@@ -98,8 +128,14 @@ static BOXES_AT: AtomicU64 = AtomicU64::new(0);
 /// Bounding boxes of every entity except the local player.
 static BOXES: LazyLock<snapshot::Snapshot<(u32, Aabb)>> = LazyLock::new(snapshot::Snapshot::new);
 
+/// # Safety
+///
+/// Game thread, inside `detour` after the original accessor returned (invariant 3), with `instance`
+/// the ClientInstance just copied from the live client: it is passed as `this` to the game's
+/// local-player getter (invariant 5). The vtable pointer is copied fault-safely and must lie in the
+/// main image, and the getter must be in its `.text`, before anything is called.
 unsafe fn local_player(l: &Layout, instance: usize) -> Option<usize> {
-    let vtable = copy_field::<usize>(instance, 0)?;
+    let vtable = copy_address(instance, 0)?;
     let (base, end) = layout::image();
     if !(base..end).contains(&vtable)
         || vtable
@@ -109,7 +145,7 @@ unsafe fn local_player(l: &Layout, instance: usize) -> Option<usize> {
     {
         return None;
     }
-    let getter = copy_field::<usize>(vtable, l.vt_local_player)?;
+    let getter = copy_address(vtable, l.vt_local_player)?;
     if !layout::is_code_address(getter) {
         return None;
     }
@@ -117,30 +153,36 @@ unsafe fn local_player(l: &Layout, instance: usize) -> Option<usize> {
     Some(get(instance as *const c_void) as usize)
 }
 
+/// # Safety
+///
+/// Game thread, inside `detour` after the original accessor returned (invariant 3), with `client`
+/// the argument the game passed to it and `l` this build's layout (invariant 2). Top-level fields
+/// are copied through Windows; each sampler validates its own reads, and nothing
+/// native is retained past the call.
 unsafe fn sample(l: &Layout, client: *const u8) -> Option<()> {
     let _profile = Scope::new(Stage::NativeSample);
     // The game may have taken a different path through the original accessor.
     // Validate each field we copy, including during scene transitions.
-    let instance = copy_field::<usize>(client as usize, l.client_instance)?;
+    let instance = copy_address(client as usize, l.client_instance)?;
     if instance == 0 {
-        terrain_session::observe_presence(false, GetTickCount64());
+        terrain_session::observe_presence(false, tick_ms());
         player_roster::clear();
         return None;
     }
     let player = local_player(l, instance)?;
-    terrain_session::observe_presence(player != 0, GetTickCount64());
+    terrain_session::observe_presence(player != 0, tick_ms());
     if player == 0 {
         player_roster::clear();
         return None;
     }
-    let state: usize = copy_field(player, l.actor_state)?;
-    let bounds: usize = copy_field(player, l.actor_aabb)?;
-    let eye: [f32; 3] = copy_field(state, 0)?;
-    let feet: f32 = copy_field(bounds, 4)?;
+    let state = copy_address(player, l.actor_state)?;
+    let bounds = copy_address(player, l.actor_aabb)?;
+    let eye: [f32; 3] = copy_f32s(state, 0)?;
+    let feet = copy_f32(bounds, 4)?;
     if !eye.into_iter().all(f32::is_finite) || !feet.is_finite() {
         return None;
     }
-    let now = GetTickCount64();
+    let now = tick_ms();
     X.store(eye[0].floor() as i32, Ordering::Relaxed);
     Y.store(feet.floor() as i32, Ordering::Relaxed);
     Z.store(eye[2].floor() as i32, Ordering::Relaxed);
@@ -181,7 +223,7 @@ unsafe fn sample(l: &Layout, client: *const u8) -> Option<()> {
     let flight = blocks::flight::wanted();
     let feed = hits::wanted();
     if let Some(view) = (look || flight || feed)
-        .then(|| copy_field::<[f32; 12]>(instance, l.view_matrix))
+        .then(|| copy_f32s::<12>(instance, l.view_matrix))
         .flatten()
     {
         // The view basis is (right, up, back); the camera looks along -back.
@@ -235,6 +277,11 @@ pub(crate) fn sampling_failed() -> bool {
     SAMPLE_FUSE.tripped()
 }
 
+/// # Safety
+///
+/// A MinHook detour over the accessor found by `ACCESSOR_SIGNATURE` (invariant 4): only the game
+/// calls it, with that function's ABI. `ORIGINAL` holds the trampoline, stored before the hook was
+/// first enabled, so it is a valid function pointer whenever this runs.
 unsafe extern "system" fn detour(client: *const u8) -> u8 {
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     let original: AccessorFn = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
@@ -250,7 +297,7 @@ unsafe extern "system" fn detour(client: *const u8) -> u8 {
 }
 
 fn fresh(at: u64) -> bool {
-    at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) <= SAMPLE_MAX_AGE_MS
+    at != 0 && tick_ms().saturating_sub(at) <= SAMPLE_MAX_AGE_MS
 }
 
 /// The local player's block position, if in a world.
@@ -271,7 +318,7 @@ pub fn position() -> Option<(i32, i32, i32)> {
 pub fn in_world_view_now() -> bool {
     const RECENT_MS: u64 = 150;
     let at = SAMPLED_AT.load(Ordering::Relaxed);
-    at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) <= RECENT_MS
+    at != 0 && tick_ms().saturating_sub(at) <= RECENT_MS
 }
 
 /// For analysis: (image base, ClientInstance, local player) as of the last
@@ -367,6 +414,10 @@ pub fn acquire() -> Result<(), String> {
     let target = layout()?.accessor as *mut c_void;
     let mut users = USERS.lock().unwrap_or_else(|e| e.into_inner());
     if !ENABLED.load(Ordering::Relaxed) {
+        // SAFETY: `target` is the accessor found by signature on a known build (`layout()`
+        // succeeded, invariant 2), `detour` has its exact ABI, and the trampoline is stored in
+        // `ORIGINAL` before `MH_EnableHook` makes the detour reachable (invariant 4). The `USERS`
+        // lock serializes install/remove.
         unsafe {
             if ORIGINAL.load(Ordering::Acquire) == 0 {
                 match MH_Initialize() {
@@ -397,6 +448,9 @@ pub fn release() -> Result<(), String> {
         return Ok(());
     }
     if *users == 1 {
+        // SAFETY: Disables the hook this module created on `target`, under the `USERS` lock;
+        // `drain` then waits for any call already inside `detour` to return before the DLL may
+        // unload, and the release is refused if it does not.
         unsafe {
             match MH_DisableHook(target) {
                 MH_STATUS::MH_OK | MH_STATUS::MH_ERROR_DISABLED => {}

@@ -665,17 +665,19 @@ pub(super) fn draw<'a>(
 
 /// Draw at the fitted size without changing ImGui's font scale or opening its
 /// implicit Debug window. These pointers belong to the active Ui frame only.
-struct Text {
+struct Text<'ui> {
     list: *mut hudhook::imgui::sys::ImDrawList,
     font: *mut hudhook::imgui::sys::ImFont,
     size: f32,
+    frame: std::marker::PhantomData<&'ui Ui>,
 }
-impl Text {
-    fn new(size: f32) -> Self {
+impl<'ui> Text<'ui> {
+    fn new(_ui: &'ui Ui, size: f32) -> Self {
         Self {
             list: unsafe { hudhook::imgui::sys::igGetBackgroundDrawList() },
             font: unsafe { hudhook::imgui::sys::igGetFont() },
             size,
+            frame: std::marker::PhantomData,
         }
     }
     fn add_text(&self, position: [f32; 2], color: [f32; 4], text: impl AsRef<str>) {
@@ -705,7 +707,7 @@ impl Text {
 #[allow(clippy::too_many_arguments)]
 fn paint_row(
     d: &hudhook::imgui::DrawListMut<'_>,
-    text: &Text,
+    text: &Text<'_>,
     row: &Row,
     m: &Metrics,
     x: [f32; 3],
@@ -789,7 +791,7 @@ fn paint(ui: &Ui, position: [i32; 2], rows: &[Row], layout: &Layout, compact: bo
     let y = origin(position[1], screen[1], height);
     crate::hud_editor::measure("hud", [width, height]);
     let d = ui.get_background_draw_list();
-    let text = Text::new(font);
+    let text = Text::new(ui, font);
     d.add_rect(
         [x + 1., y + 5. * scale],
         [x + width + 1., y + height + 5. * scale],

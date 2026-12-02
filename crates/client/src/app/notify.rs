@@ -7,8 +7,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use crate::platform::time::tick_ms;
 use hudhook::imgui::Ui;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 /// How long a notification stays (ms), the last part of which it fades.
 const LIFETIME_MS: u64 = 2600;
@@ -103,7 +103,7 @@ pub fn ready() {
 /// Shows `text` for a moment. Ignored while starting up or when switched off.
 pub fn push(text: &str) {
     if ENABLED.load(Ordering::Relaxed) && READY.load(Ordering::Relaxed) {
-        let now = unsafe { GetTickCount64() };
+        let now = tick_ms();
         QUEUE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -113,7 +113,7 @@ pub fn push(text: &str) {
 
 /// Draws the notifications, newest at the bottom, above the bottom-right corner.
 pub fn draw(ui: &Ui) {
-    let now = unsafe { GetTickCount64() };
+    let now = tick_ms();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let toasts = queue.visible(now);
     if toasts.is_empty() {

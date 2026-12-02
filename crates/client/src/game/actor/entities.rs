@@ -21,6 +21,12 @@ static POOL_REGISTRY: AtomicUsize = AtomicUsize::new(0);
 static AABB_POOL: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether a pool's pages hold the component at `component`.
+///
+/// # Safety
+///
+/// Game thread, inside the current sampling callback (invariant 3), with `memory` belonging to this
+/// enumeration. `pool` need not be valid: its page vector is checked readable by `span` before the
+/// page pointers in it are read; `component` is only compared, never read.
 unsafe fn pool_holds(memory: &mut ReadBatch, l: &Layout, pool: usize, component: usize) -> bool {
     let Some((pages, pages_end)) = pool
         .checked_add(l.pool_pages)
@@ -43,6 +49,12 @@ unsafe fn pool_holds(memory: &mut ReadBatch, l: &Layout, pool: usize, component:
 
 /// Finds the bounding-box pool of `registry`: the one that stores the
 /// player's own box. Looked up once per registry.
+///
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `registry` need not be valid: the pool-map vector
+/// is validated by `span` and each node's pool pointer is read inside it; a cached pool is
+/// re-validated by `pool_holds` before it is reused.
 unsafe fn aabb_pool(
     memory: &mut ReadBatch,
     l: &Layout,
@@ -84,9 +96,19 @@ fn live_entity(entity: u32) -> bool {
 
 /// Confirm both generation and dense slot through the pool's sparse mapping.
 /// A recycled entity index must never resurrect a deleted entity's box.
+///
+/// # Safety
+///
+/// As for [`pool_slot_checked`], with `sparse` a range already checked readable with 8-byte
+/// elements (`span`).
 unsafe fn pool_slot(sparse: (usize, usize), entity: u32) -> Option<usize> {
     pool_slot_checked(sparse, entity, readable)
 }
+/// # Safety
+///
+/// `sparse` must be a `(begin, end)` range already checked readable with 8-byte elements (`span`),
+/// so the page pointer at any `slot < end` may be read; `check` must return true only for readable
+/// ranges, since it gates the 4-byte entry read. Game thread, current callback (invariant 3).
 unsafe fn pool_slot_checked(
     sparse: (usize, usize),
     entity: u32,
@@ -111,6 +133,12 @@ unsafe fn pool_slot_checked(
 }
 
 /// Resolve several component types with one walk of the registry's pool map.
+///
+/// # Safety
+///
+/// Game thread, current callback (invariant 3). `registry` need not be valid: the pool-map vector
+/// is validated by `span`, nodes are read inside it, and a pool is returned only when its first
+/// 0x60 bytes are readable.
 pub(in crate::game) unsafe fn component_pools<const N: usize>(
     memory: &mut ReadBatch,
     registry: usize,
@@ -147,6 +175,11 @@ pub(in crate::game) struct PoolView {
     size: usize,
 }
 impl PoolView {
+    /// # Safety
+    ///
+    /// Game thread, current callback (invariant 3), and the view must not outlive that callback:
+    /// the vector ranges are validated here but stay valid only while the game cannot change the
+    /// pool. `pool` need not be valid; each header vector is checked by `span`.
     pub unsafe fn new(memory: &mut ReadBatch, pool: usize, size: usize) -> Option<Self> {
         Some(Self {
             sparse: memory.span(pool.checked_add(8)?, 8)?,
@@ -162,14 +195,25 @@ impl PoolView {
     pub fn entities(&self) -> std::ops::Range<usize> {
         self.dense.0..self.dense.1
     }
+    /// # Safety
+    ///
+    /// Same callback as [`PoolView::new`] (invariant 3), so the ranges it captured are still live;
+    /// every read is bounded by them and by `memory.readable`.
     unsafe fn slot(&self, memory: &mut ReadBatch, entity: u32) -> Option<usize> {
         let slot = pool_slot_checked(self.sparse, entity, |p, n| memory.readable(p, n))?;
         let dense = self.dense.0.checked_add(slot.checked_mul(4)?)?;
         (dense < self.dense.1 && read::<u32>(dense) == entity).then_some(slot)
     }
+    /// # Safety
+    ///
+    /// Same callback as [`PoolView::new`] (invariant 3); see [`PoolView::slot`].
     pub unsafe fn contains(&self, memory: &mut ReadBatch, entity: u32) -> bool {
         self.slot(memory, entity).is_some()
     }
+    /// # Safety
+    ///
+    /// Same callback as [`PoolView::new`] (invariant 3). The returned address is checked readable
+    /// for the component size but is valid only until the callback returns.
     pub unsafe fn component(&self, memory: &mut ReadBatch, entity: u32) -> Option<usize> {
         if self.size == 0 {
             return None;
@@ -186,6 +230,11 @@ impl PoolView {
 
 /// Resolve components afresh on the game thread; never retain native pointers
 /// between updates. Related pools are found together by `component_pools`.
+///
+/// # Safety
+///
+/// A live pool in the current game-thread callback (invariant 3), or a test-owned fake one. `pool`
+/// need not be valid: each vector is validated by `span` and the result by `readable`.
 #[cfg(test)]
 pub(in crate::game) unsafe fn component(pool: usize, entity: u32, size: usize) -> Option<usize> {
     let slot = pool_slot(span(pool + 8, 8)?, entity)?;
@@ -204,6 +253,13 @@ pub(in crate::game) unsafe fn component(pool: usize, entity: u32, size: usize) -
 }
 
 /// Copies every entity's box except the player's own into `out`.
+///
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3), with `l` the layout
+/// resolved for this build (invariant 2). `player` need not be valid: its registry field, the pool
+/// vectors, each component page and each entry are checked readable before being read, and boxes
+/// leave as owned copies.
 pub(in crate::game) unsafe fn collect_boxes(
     l: &Layout,
     player: usize,
@@ -265,6 +321,12 @@ const ON_GROUND: u32 = 0xC290_78A0;
 const HEAD_IN_WATER: u32 = 0x8971_8A63;
 
 /// Flags are determined by current entity membership, not component bytes.
+///
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3). `player` need not be
+/// valid: its first 0x1C bytes are checked readable, and the pool lookups are validated by
+/// `component_pools` and `PoolView`.
 unsafe fn actor_flag_membership<const N: usize>(player: usize, hashes: [u32; N]) -> [bool; N] {
     let mut memory = ReadBatch::new();
     if !memory.readable(player, 0x1C) {
@@ -277,15 +339,30 @@ unsafe fn actor_flag_membership<const N: usize>(player: usize, hashes: [u32; N])
             .is_some_and(|view| view.contains(&mut memory, entity))
     })
 }
+/// # Safety
+///
+/// As for [`actor_flag_membership`]: game thread, current callback; `player` is checked readable
+/// before use.
 pub(in crate::game) unsafe fn actor_on_ground(player: usize) -> bool {
     actor_flag_membership(player, [ON_GROUND])[0]
 }
 /// One registry scan for simultaneous grounded jumping and underwater floating.
+///
+/// # Safety
+///
+/// As for [`actor_flag_membership`]: game thread, current callback; `player` is checked readable
+/// before use.
 pub(in crate::game) unsafe fn actor_jump_state(player: usize) -> [bool; 2] {
     actor_flag_membership(player, [ON_GROUND, HEAD_IN_WATER])
 }
 
 // Sparse/dense lookup with the native getter's entity-generation check.
+/// # Safety
+///
+/// `player` must be the live local player actor of the current game-thread callback (invariant 3)
+/// and readable for at least 0x1C bytes: its registry (+0x10) and entity id (+0x18) are read
+/// without a check. The pool map, sparse page, component page and the returned component are all
+/// validated.
 pub(in crate::game) unsafe fn actor_flags(player: usize) -> Option<usize> {
     let registry: usize = read(player + 0x10);
     let entity: u32 = read(player + 0x18);
@@ -339,6 +416,8 @@ mod tests {
         actor[2] = registry.as_ptr() as usize;
         actor[3] = 0x40001;
         let player = actor.as_mut_ptr() as usize;
+        // SAFETY: `actor`, `registry`, `nodes`, `pool`, `dense` and `sparse` are live locals
+        // forming a fake registry; every write lands inside `nodes`, `sparse`, `actor` or `dense`.
         unsafe {
             assert!(!actor_on_ground(0));
             assert_eq!(actor_jump_state(0), [false, false]);
@@ -381,6 +460,8 @@ mod tests {
         pool[10] = pages.as_ptr() as usize;
         pool[11] = pool[10] + 8;
         let p = pool.as_ptr() as usize;
+        // SAFETY: `pool`, `entities`, `sparse` and `data` are live locals forming a fake pool; the
+        // writes land in `entities[0]` (through `pool[4]`) and `sparse[1]`.
         unsafe {
             let mut memory = ReadBatch::new();
             let view = PoolView::new(&mut memory, p, 8).unwrap();
@@ -426,6 +507,8 @@ mod tests {
         pool[11] = pool[10] + pages.len() * 8;
         let p = black_box(pool.as_ptr() as usize);
         let expected = (N * (N + 1) / 2 * 32) as u64;
+        // SAFETY: Reads only the live fake pool built from `ids`, `sparse`, `data` and `pages`
+        // above, through `component`, which validates each access.
         let old = || unsafe {
             let mut sum = 0u64;
             for _ in 0..32 {
@@ -436,6 +519,8 @@ mod tests {
             }
             assert_eq!(sum, expected);
         };
+        // SAFETY: Reads only the live fake pool built from `ids`, `sparse`, `data` and `pages`
+        // above, through `PoolView`, which validates each access.
         let new = || unsafe {
             let mut sum = 0u64;
             for _ in 0..32 {
@@ -463,6 +548,8 @@ mod tests {
         let before = median(&old);
         let after = median(&new);
         let mut memory = ReadBatch::new();
+        // SAFETY: Reads only the live fake pool built above, through `PoolView`, which validates
+        // each access.
         unsafe {
             let view = PoolView::new(&mut memory, p, 8).unwrap();
             for &id in &ids {
@@ -505,18 +592,23 @@ mod tests {
         registry[13] = node.as_ptr() as usize;
         registry[14] = registry[13] + 32;
         let player = [registry.as_ptr() as usize];
-        // Layout contains only usize fields; unused offsets stay zero.
+        // SAFETY: `Layout` contains only integer fields, for which all-zero is valid; the
+        // fields this test needs are set below and the rest stay zero.
         let mut layout: Layout = unsafe { std::mem::zeroed() };
         layout.registry_pools = 0x68;
         layout.pool_entities = 0x20;
         layout.pool_pages = 0x50;
         layout.pool_page_len = 128;
         let mut out = Vec::new();
+        // SAFETY: `layout`, `player`, `registry`, `node`, `pool` and the component arrays are live
+        // locals forming a fake registry and pool; `collect_boxes` validates every read.
         unsafe { collect_boxes(&layout, player.as_ptr() as usize, own, &mut out) };
         let expected: Aabb = components[1][..6].try_into().unwrap();
         assert_eq!(out, vec![(0x80002, expected)]);
 
         // Despawn without clearing the component's old coordinates.
+        // SAFETY: Writes `sparse_page[2]` through the live local's pointer, then rescans the same
+        // fake registry.
         unsafe {
             (sparse_pages[0] as *mut u32).add(2).write(u32::MAX);
             collect_boxes(&layout, player.as_ptr() as usize, own, &mut out);

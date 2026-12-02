@@ -5,7 +5,6 @@ use crate::signatures::{
     LEVEL_NAME_FIELD_SIGNATURE,
 };
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 static GETTER: OnceLock<Option<usize>> = OnceLock::new();
 static DIFFICULTY: OnceLock<Option<usize>> = OnceLock::new();
@@ -24,7 +23,7 @@ pub(super) fn diagnostic() -> String {
     match guard.as_ref() {
         Some((at, value)) => format!(
             "DebugHUD details age={}ms: {value:?}",
-            unsafe { GetTickCount64() }.saturating_sub(*at)
+            crate::platform::time::tick_ms().saturating_sub(*at)
         ),
         None => "DebugHUD details: no sample (enable F3 in a world)".into(),
     }
@@ -51,6 +50,11 @@ pub(crate) fn prepare_identity() -> Result<(), String> {
         Err("ワールドIDの取得位置を確認できません".into())
     }
 }
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3). `player` need not be
+/// valid: it is checked readable through its level field (+0x200) before that is read, and
+/// [`read_details`] validates the level.
 pub(crate) unsafe fn identity(player: usize) -> Option<crate::game::terrain_session::Identity> {
     let getter = GETTER.get().copied().flatten()?;
     let mut memory = ReadBatch::new();
@@ -69,6 +73,12 @@ pub(crate) unsafe fn identity(player: usize) -> Option<crate::game::terrain_sess
 }
 /// The world's name as in the world list (not its ID), if this build's
 /// reader is verified (`prepare_identity`).
+///
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3). `player` need not be
+/// valid: it is checked readable through its level field (+0x200) before that is read, and
+/// [`read_details`] validates the level.
 pub(crate) unsafe fn world_name(player: usize) -> Option<String> {
     let getter = GETTER.get().copied().flatten()?;
     let mut memory = ReadBatch::new();
@@ -83,8 +93,15 @@ pub(crate) fn details() -> Option<Details> {
     }
     let guard = NAME.lock().ok()?;
     let (at, name) = guard.as_ref()?;
-    (unsafe { GetTickCount64() }.saturating_sub(*at) < 1000).then(|| name.clone())
+    (crate::platform::time::tick_ms().saturating_sub(*at) < 1000).then(|| name.clone())
 }
+/// # Safety
+///
+/// Game thread, current callback (invariant 3), with `getter` resolved on an analyzed build
+/// (invariant 2). `level` need not be valid: its first 0x98 bytes are checked readable, its vtable
+/// must lie in the main image with this build's verified getter slots, the flag and data fields are
+/// read inside the checked range, and every string and the difficulty word are checked before being
+/// read.
 unsafe fn read_details(m: &mut ReadBatch, level: usize, getter: usize) -> Option<Details> {
     if !m.readable(level, 0x98) {
         return None;
@@ -129,6 +146,11 @@ unsafe fn read_details(m: &mut ReadBatch, level: usize, getter: usize) -> Option
         ..Default::default()
     })
 }
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, with `player` and `client` from that callback
+/// (invariant 3). `player` is checked readable through +0x208 before its level is read, and the
+/// level, biome and sound readers validate their own reads.
 pub(super) unsafe fn sample(player: usize, client: usize, position: [i32; 3], now: u64) {
     if super::SUBSCRIBERS.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;

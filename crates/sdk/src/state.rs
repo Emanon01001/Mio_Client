@@ -19,9 +19,19 @@ impl Vec3 {
         self.x.hypot(self.z)
     }
     pub fn normalized(self) -> Option<Self> {
-        let length = self.length();
-        (length.is_finite() && length > 1e-6)
-            .then(|| Self::new(self.x / length, self.y / length, self.z / length))
+        if !self.is_finite() {
+            return None;
+        }
+        // The length of a finite f32 vector may exceed what a single f32 can hold.
+        let [x, y, z] = [self.x, self.y, self.z].map(f64::from);
+        let length = (x * x + y * y + z * z).sqrt();
+        (length > f64::from(1e-6_f32)).then(|| {
+            Self::new(
+                (x / length) as f32,
+                (y / length) as f32,
+                (z / length) as f32,
+            )
+        })
     }
 }
 impl From<[f32; 3]> for Vec3 {

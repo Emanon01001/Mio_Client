@@ -4,10 +4,10 @@
 use crate::game::entities::{component_pools, PoolView};
 use crate::game::memory::ReadBatch;
 use crate::game::{acquire, known_build, read, release};
+use crate::platform::time::tick_ms;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 /// FNV-1a (32-bit) of a component's type name: the id its pool is registered
 /// under in the entity registry.
@@ -118,12 +118,23 @@ type NameCache = (usize, HashMap<u32, CachedName>);
 static NAMES: LazyLock<Mutex<NameCache>> = LazyLock::new(|| Mutex::new((0, HashMap::new())));
 
 /// The current { min, max, value } of attribute `id` in an attribute map.
+///
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `component` (invariant 3). `component` need not
+/// be valid: `attribute_table` validates both vectors, and each key and value is read inside them
+/// (the current value at +0x74..+0x80 lies within the 0x88-byte element).
 unsafe fn attribute(memory: &mut ReadBatch, component: usize, id: u32) -> Option<[f32; 3]> {
     let (keys, values, count) = attribute_table(memory, component)?;
     let index = (0..count).find(|&i| read::<u32>(keys + i * 4) == id)?;
     let current: [f32; 3] = read(values + index * ATTRIBUTE_STRIDE + ATTRIBUTE_CURRENT);
     current.iter().all(|v| v.is_finite()).then_some(current)
 }
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `component` (invariant 3). `component` need not
+/// be valid: the key and value vectors are checked readable by `span`, and the table is accepted
+/// only with this build's element size (invariant 2).
 unsafe fn attribute_table(
     memory: &mut ReadBatch,
     component: usize,
@@ -139,6 +150,11 @@ unsafe fn attribute_table(
 }
 
 /// Current and maximum health from an attribute map.
+///
+/// # Safety
+///
+/// As for [`attribute()`]: game thread, inside the callback that supplied `component`; every read is
+/// validated.
 pub(in crate::game) unsafe fn health(
     memory: &mut ReadBatch,
     component: usize,
@@ -148,6 +164,13 @@ pub(in crate::game) unsafe fn health(
 }
 
 /// Local health sampled even while a death screen prevents the HUD callback.
+///
+/// # Safety
+///
+/// Game thread, inside the callback that supplied `player` (invariant 3); it also runs where a
+/// death screen stops the HUD callback, so the caller must still be on the game thread. `player`
+/// need not be valid: its first 0x1C bytes are checked readable, and the pool, component and
+/// attribute reads are validated.
 pub(in crate::game) unsafe fn own_health(player: usize) -> Option<(f32, f32)> {
     let mut m = ReadBatch::new();
     if !m.readable(player, 0x1c) {
@@ -160,6 +183,10 @@ pub(in crate::game) unsafe fn own_health(player: usize) -> Option<(f32, f32)> {
     health(&mut m, component)
 }
 
+/// # Safety
+///
+/// As for [`attribute()`]: game thread, inside the callback that supplied `component`; the table is
+/// validated by `attribute_table` and every key and value is read inside it.
 unsafe fn vitals(memory: &mut ReadBatch, component: usize) -> Option<Vitals> {
     let (keys, values, count) = attribute_table(memory, component)?;
     let mut found = [None; 14];
@@ -200,6 +227,12 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | ':'))
 }
 
+/// # Safety
+///
+/// Game thread, inside the HUD callback that supplied `player` (invariant 3). `player` need not be
+/// valid: its first 0x1C bytes are checked readable, and every pool, component, string and vtable
+/// read goes through `ReadBatch`/`PoolView` validation. Only owned copies (names as `Arc<str>`,
+/// numbers) leave.
 unsafe fn collect(
     player: usize,
     surrounding: bool,
@@ -318,6 +351,12 @@ pub(in crate::game) fn valid_bounds(b: &crate::game::Aabb) -> bool {
 }
 
 /// Only called inside the HUD hook, while the local player is live.
+///
+/// # Safety
+///
+/// Only inside the HUD hook on the game thread, while `player` is the live local player (invariant
+/// 3). The owner fields at +0x10/+0x18 are read only after `collect` returned `Some`, which
+/// required those 0x1C bytes to be readable.
 pub(in crate::game) unsafe fn sample(player: usize, now: u64) {
     let surrounding = USERS.load(Ordering::Relaxed) != 0;
     if (!surrounding && VITAL_USERS.load(Ordering::Relaxed) == 0)
@@ -402,7 +441,7 @@ fn fresh<T>(surrounding: bool, read: impl FnOnce(&Snapshot) -> T) -> Option<T> {
     if surrounding && !snapshot.surrounding {
         return None;
     }
-    (unsafe { GetTickCount64() }.saturating_sub(snapshot.at) <= MAX_AGE_MS).then(|| read(snapshot))
+    (tick_ms().saturating_sub(snapshot.at) <= MAX_AGE_MS).then(|| read(snapshot))
 }
 
 /// The latest reading's time and entities, for callers that diff successive
@@ -522,6 +561,9 @@ mod tests {
                 ],
                 ATTRIBUTE_STRIDE,
             );
+            // SAFETY: `at` is a component slot inside one of this fake pool's live `pages` vectors,
+            // sized for `ATTRIBUTES_SIZE`, and the copy writes exactly `attributes.component`,
+            // which is that size.
             let attrs = Box::new(FakePool::new(count, ATTRIBUTES_SIZE, |at| unsafe {
                 std::ptr::copy_nonoverlapping(
                     attributes.component.as_ptr(),
@@ -529,6 +571,9 @@ mod tests {
                     attributes.component.len(),
                 );
             }));
+            // SAFETY: `at` is a slot of `IDENTIFIER_SIZE` bytes inside this fake pool's live pages;
+            // the 6-byte name and the length/capacity words land inside the string at
+            // `IDENTIFIER_NAME`, within that slot.
             let ids = Box::new(FakePool::new(count, IDENTIFIER_SIZE, |at| unsafe {
                 std::ptr::copy_nonoverlapping(
                     b"player".as_ptr(),
@@ -569,17 +614,27 @@ mod tests {
         let mut fixture = Fixture::new(512);
         *NAMES.lock().unwrap() = (0, HashMap::new());
         let player = fixture.player.as_ptr() as usize;
+        // SAFETY: `fixture` owns a complete fake registry, pools and player; `collect` validates
+        // every read.
         let (all, expected) = unsafe { collect(player, true) }.unwrap();
         assert_eq!(all.len(), 512);
         assert!(expected.is_some());
+        // SAFETY: `fixture` owns a complete fake registry, pools and player; `collect` validates
+        // every read.
         let (local, actual) = unsafe { collect(player, false) }.unwrap();
         assert!(local.is_empty());
         assert_eq!(actual, expected);
         // Local data remains available when no identifier pool exists at all.
+        // SAFETY: Clears one word of the live `fixture._nodes` vector (index 5 of 8), dropping the
+        // identifier pool.
         unsafe {
             fixture._nodes.as_mut_ptr().add(5).write(0);
         }
+        // SAFETY: `fixture` is still alive; `collect` validates every read of the edited fake
+        // registry.
         assert_eq!(unsafe { collect(player, false) }.unwrap().1, expected);
+        // SAFETY: `fixture` is still alive; `collect` validates every read of the edited fake
+        // registry.
         assert!(unsafe { collect(player, true) }.is_none());
         *NAMES.lock().unwrap() = (0, HashMap::new());
     }
@@ -600,7 +655,7 @@ mod tests {
         let _reset = Reset;
         let owner = (0x1000, 0x40001);
         VITAL_USERS.store(1, Ordering::Relaxed);
-        let now = unsafe { GetTickCount64() };
+        let now = tick_ms();
         *SNAPSHOT.lock().unwrap() = Some(Snapshot {
             at: now,
             owner,
@@ -641,6 +696,8 @@ mod tests {
                 let mut samples = Vec::new();
                 for i in 0..500 {
                     let start = std::time::Instant::now();
+                    // SAFETY: `fixture` owns a complete fake registry, pools and player; `collect`
+                    // validates every read.
                     let value = unsafe { collect(fixture.player.as_ptr() as usize, full) }.unwrap();
                     std::hint::black_box(value);
                     if i >= 50 {
@@ -694,6 +751,9 @@ mod tests {
         let mut values = vec![0u64; rows.len() * stride / 8];
         for (i, &(_, min, max, value)) in rows.iter().enumerate() {
             let at = values.as_mut_ptr() as usize + i * stride + ATTRIBUTE_CURRENT;
+            // SAFETY: `at` is `ATTRIBUTE_CURRENT` bytes into element `i` of the live `values`
+            // vector, which holds `rows.len() * stride` bytes, so the 12-byte write stays inside
+            // it.
             unsafe { (at as *mut [f32; 3]).write_unaligned([min, max, value]) };
         }
         let mut component = [0usize; ATTRIBUTES_SIZE / 8];
@@ -740,6 +800,8 @@ mod tests {
         );
         let at = player.component.as_ptr() as usize;
         let mut memory = ReadBatch::new();
+        // SAFETY: `player` owns the fake attribute map at `at` (its key and value vectors); the
+        // readers validate every access.
         unsafe {
             assert_eq!(attribute(&mut memory, at, 2), Some([0., 20., 5.]));
             assert_eq!(attribute(&mut memory, at, 99), None);
@@ -755,6 +817,7 @@ mod tests {
             ATTRIBUTE_STRIDE,
         );
         let at = pig.component.as_ptr() as usize;
+        // SAFETY: `pig` owns the fake attribute map at `at`; the readers validate every access.
         unsafe {
             assert_eq!(health(&mut memory, at), Some((10., 10.)));
             assert_eq!(vitals(&mut memory, at), None);
@@ -764,6 +827,8 @@ mod tests {
     #[test]
     fn unknown_layouts_and_bad_values_are_rejected() {
         let mut memory = ReadBatch::new();
+        // SAFETY: Every map passed here is a live local or deliberately invalid (null, zeroed,
+        // wrong stride); the readers validate each access, which is what this test checks.
         unsafe {
             // Another element size: this is not the layout that was analyzed.
             let other = map(&[(6, 0., 20., 20.)], ATTRIBUTE_STRIDE + 8);

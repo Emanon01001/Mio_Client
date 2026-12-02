@@ -2,7 +2,7 @@
 //! module, plus a small always-on HUD showing which modules are enabled.
 
 mod feature_list;
-mod file_dialog;
+pub(crate) mod file_dialog;
 mod fonts;
 pub(crate) use fonts::debug_font;
 mod hud_card;
@@ -641,9 +641,7 @@ impl ImguiRenderLoop for Gui {
         let key_allowed = menu_key_allowed(
             self.menu_key,
             io.want_text_input,
-            crate::game::inventory::chat_open(unsafe {
-                windows_sys::Win32::System::SystemInformation::GetTickCount64()
-            }),
+            crate::game::inventory::chat_open(crate::platform::time::tick_ms()),
         );
         let open = MENU_OPEN.load(Ordering::Acquire);
         MENU_OPEN.store(
